@@ -163,6 +163,10 @@ const emit = value => {
   }, THROTTLE_MS)
 }
 
+// VS Code keeps one client per window (the newest wins): ide-ref's bridges,
+// one per session, would take it from each other and from Claude Code itself.
+const isVsCode = lock => /visual studio code|cursor|windsurf|vscodium/i.test(lock.ideName ?? '')
+
 const readLocks = () => {
   let files = []
   try {
@@ -178,7 +182,7 @@ const readLocks = () => {
         return undefined
       }
     })
-    .filter(l => l && l.transport === 'ws' && isAlive(l.pid))
+    .filter(l => l && l.transport === 'ws' && !isVsCode(l) && isAlive(l.pid))
 }
 
 const projectFor = (file, lock) =>
