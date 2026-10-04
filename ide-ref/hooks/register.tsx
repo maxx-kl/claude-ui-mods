@@ -48,6 +48,11 @@ const setHidden = async ($: EngineInterface, hide: boolean) => {
   await update($, isHidden, () => hide)
 }
 
+// The desktop app starts its sessions with this entrypoint; the CLI, IDE
+// extensions and SDK hosts use others. Known at session.start, before any
+// surface attaches.
+const isDesktop = async ($: EngineInterface) => (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) === 'claude-desktop'
+
 // The desktop app's PATH may lack nvm or Homebrew; ask a login shell.
 const findNode = async ($: EngineInterface) => {
   try {
@@ -156,14 +161,22 @@ const activate = async ($: EngineInterface, sel: IdeRef) => {
   }
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  // Off for this kind of session (the desktop and cli options): no command,
+  // band, shortcut or IDE connection. Unset counts as on.
+  let isEnabled = false
+
   on('session.start', async ($, e, next) => {
+    const desktop = await isDesktop($)
+    isEnabled = (desktop ? options.desktop : options.cli) !== false
+    if (!isEnabled) return next(e)
+
     await syncHidden($)
-    // One line: the typeahead shows a paragraph break as a space.
+    // One line: the typeahead shows a paragraph break as a space. ⌥i, Space
+    // works in the desktop app only, so the tip is shown there alone.
     await $.command.register({
       name: COMMAND,
-      description:
-        'Show or hide the JetBrains IDE file reference band (on | off; no argument toggles). Tip: ⌥i, Space inserts ref (US/ABC layout)',
+      description: `Show or hide the JetBrains IDE file reference band (on | off; no argument toggles)${desktop ? '. Tip: ⌥i, Space inserts ref (US/ABC layout)' : ''}`,
       argumentHint: '[on|off]',
       immediate: true,
     })
@@ -186,7 +199,7 @@ export const register: Register = on => {
   })
 
   on('prompt.edit', async ($, e, next) => {
-    if (e.inputText !== TRIGGER) return next(e)
+    if (!isEnabled || e.inputText !== TRIGGER) return next(e)
     const sel = await read($, current)
     if (sel === null) return next(e)
 
@@ -201,7 +214,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const sel = await read($, current)
-    if (e.props.hasSurvey || sel === null || (await read($, isHidden))) return next(e)
+    if (!isEnabled || e.props.hasSurvey || sel === null || (await read($, isHidden))) return next(e)
 
     const lines = lineRange(sel)
     // The project shows only when the file is outside the session's directory.

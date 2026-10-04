@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## What this is
 
-A Claude Code plugin marketplace (`claude-mods`) of **mods**: plugins built from function hooks that add UI and behaviour inside a Claude Code session. Each mod is a self-contained plugin folder at the repo root.
+A Claude Code plugin marketplace (`claude-ui-mods`) of **mods**: plugins built from function hooks that add UI and behaviour inside a Claude Code session. Each mod is a self-contained plugin folder at the repo root.
 
 ```
 .claude-plugin/marketplace.json   marketplace manifest: lists every mod
@@ -46,7 +46,8 @@ Edits under `hooks/` hot-reload. ide-ref's bridge restarts itself when `bin/ide-
 - **Code style:** TypeScript/ESM, 2-space indent, single quotes, no semicolons, arrow functions. Comments explain *why* (platform quirks, protocol behaviour), not what.
 - **Helper processes have no dependencies.** `bin/*.mjs` run on the user's Node 18+ with no `node_modules`: Node built-ins only, and no global `WebSocket` (Node < 22 lacks one).
 - **Mod state** lives in atoms keyed `{ plugin: '<mod>', key }`, declared in `types/index.d.ts` under `declare module 'claude-code' { interface PluginState { ... } }`.
-- **Platform:** ide-ref's window tracking, ⌥i shortcut and IDE button use macOS (`lsappinfo`, `osascript`/System Events, `open`). Elsewhere it must still work, following selections only. Keep that fallback.
+- **Platform:** ide-ref's window tracking and IDE button use macOS (`lsappinfo`, `osascript`/System Events, `open`). Elsewhere it must still work, following selections only. Keep that fallback.
+- **Host:** the ⌥i, Space shortcut works in the desktop app only, not the CLI. Desktop sessions are told apart by `CLAUDE_CODE_ENTRYPOINT=claude-desktop`; the `desktop` and `cli` options in `userConfig` turn the whole mod off per host.
 - **Docs follow behaviour:** when a change affects what users see, update the mod's README (usage, requirements, known limitations) in the same change.
 
 ## Adding a mod

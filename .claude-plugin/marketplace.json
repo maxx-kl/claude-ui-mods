@@ -1,6 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
-  "name": "claude-mods",
+  "name": "claude-ui-mods",
   "description": "Mods for Claude Code (plugins of function hooks)",
   "owner": { "name": "Maksim Klimenko" },
   "plugins": [

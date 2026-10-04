@@ -6,7 +6,8 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 [WebStorm]  intelliflow  text-renderer.component.ts:55-62          [Insert ref]
 ```
 
-- **Insert ref**, or **⌥i then Space** in the prompt (US/ABC layout), inserts `[src/app/x.ts:55-62]` at the cursor: relative to the session's folder when the file is inside it, absolute otherwise. Lines only when something is selected.
+- **Insert ref** inserts `[src/app/x.ts:55-62]` at the cursor: relative to the session's folder when the file is inside it, absolute otherwise. Lines only when something is selected.
+- In the desktop app, **⌥i then Space** in the prompt (US/ABC layout) does the same. The shortcut doesn't work in the CLI; use **Insert ref** there.
 - **WebStorm** (the IDE's name) brings the IDE forward.
 - The project name shows when the file is outside the session's folder.
 - Follows every project window of every running JetBrains IDE: the band shows the window you used last.
@@ -14,7 +15,7 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 
 ## Requirements
 
-- macOS (window tracking, the ⌥i shortcut and the IDE button use macOS; elsewhere the band follows selections only)
+- macOS (window tracking and the IDE button use macOS; elsewhere the band follows selections only)
 - A JetBrains IDE with the [Claude Code plugin](https://code.claude.com/docs/en/jetbrains) (tested with 0.1.14-beta, WebStorm 2026.2)
 - Node.js 18 or later, found through your login shell
 - Claude Code with function hooks (mods); tested with 2.1.286
@@ -22,13 +23,27 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 ## Install
 
 ```bash
-claude plugin marketplace add maxx-kl/claude-mods
+claude plugin marketplace add maxx-kl/claude-ui-mods
 ```
 ```bash
-claude plugin install ide-ref@claude-mods
+claude plugin install ide-ref@claude-ui-mods
 ```
 
 On first use macOS asks to let Claude control your computer (Accessibility): that lets the band follow the IDE window you switch to. Without it the band shows the latest selection from any window.
+
+## Settings
+
+ide-ref runs in both the desktop app and the CLI. To turn it off in one of them, change **Run in the desktop app** or **Run in the CLI** under `/config`, or set them in `~/.claude/settings.json`:
+
+```json
+"pluginConfigs": {
+  "ide-ref@claude-ui-mods": {
+    "options": { "desktop": true, "cli": false }
+  }
+}
+```
+
+Where it's off, ide-ref adds nothing to the session: no band, no `/ide-ref`, no shortcut, and no connection to the IDE. **Run in the CLI** also covers other non-desktop hosts, such as IDE extensions. Loaded with `--plugin-dir` or `CLAUDE_CODE_PLUGIN_DIRS`, the key is `ide-ref` instead of `ide-ref@claude-ui-mods`.
 
 ## How it works
 
@@ -36,8 +51,8 @@ The IDE plugin runs a local WebSocket server per project window (`~/.claude/ide/
 
 ## Known limitations
 
-- **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
-- The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i replaces it.
+- **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. If you use the IDE's Claude terminal, turning off **Run in the CLI** keeps those sessions from connecting at all. If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
+- The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i (desktop app) replaces it.
 - The plugin's protocol is undocumented and the mod API is early access; either may change.
 
 ## Development

@@ -3,9 +3,23 @@
   "version": "0.1.0",
   "description": "Shows the active JetBrains IDE file and selection above the Claude Code prompt and inserts it as a reference",
   "author": { "name": "Maksim Klimenko" },
-  "homepage": "https://github.com/maxx-kl/claude-mods/tree/main/ide-ref",
-  "repository": "https://github.com/maxx-kl/claude-mods",
+  "homepage": "https://github.com/maxx-kl/claude-ui-mods/tree/main/ide-ref",
+  "repository": "https://github.com/maxx-kl/claude-ui-mods",
   "license": "MIT",
   "keywords": ["jetbrains", "webstorm", "ide", "reference", "mod"],
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "desktop": {
+      "type": "boolean",
+      "title": "Run in the desktop app",
+      "description": "Show the band and connect to the IDE in Claude desktop app sessions",
+      "default": true
+    },
+    "cli": {
+      "type": "boolean",
+      "title": "Run in the CLI",
+      "description": "Show the band and connect to the IDE in terminal sessions (claude) and other non-desktop hosts",
+      "default": true
+    }
+  }
 }
