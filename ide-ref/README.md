@@ -9,9 +9,10 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 - **Insert ref** inserts `[src/app/x.ts:55-62]` at the cursor: relative to the session's folder when the file is inside it, absolute otherwise. Lines only when something is selected.
 - In the desktop app, **⌥i then Space** in the prompt (US/ABC layout) does the same. The shortcut doesn't work in the CLI; use **Insert ref** there.
 - **WebStorm** (the IDE's name) brings the IDE forward.
-- The project name shows when the file is outside the session's folder.
+- The project name shows unless the session runs in that project's folder (or one inside it).
 - Follows every project window of every running JetBrains IDE: the band shows the window you used last.
 - `/ide-ref [on|off]` shows or hides the band; no argument toggles. Off also disconnects from the IDE.
+- `/ide-ref settings` chooses where ide-ref runs: the desktop app, the CLI, or both (see [Settings](#settings)).
 
 ## Requirements
 
@@ -33,17 +34,18 @@ On first use macOS asks to let Claude control your computer (Accessibility): tha
 
 ## Settings
 
-ide-ref runs in both the desktop app and the CLI. To turn it off in one of them, change **Run in the desktop app** or **Run in the CLI** under `/config`, or set them in `~/.claude/settings.json`:
+ide-ref runs in both the desktop app and the CLI. To turn it off in one of them:
+
+- `/ide-ref settings` opens a pane with a checkbox per host.
+- `/ide-ref desktop on|off` and `/ide-ref cli on|off` change one directly.
+
+Both write `~/.claude/ide-ref.json`, which you can also edit yourself; a missing file or host counts as on:
 
 ```json
-"pluginConfigs": {
-  "ide-ref@claude-ui-mods": {
-    "options": { "desktop": true, "cli": false }
-  }
-}
+{ "desktop": true, "cli": false }
 ```
 
-Where it's off, ide-ref adds nothing to the session: no band, no `/ide-ref`, no shortcut, and no connection to the IDE. **Run in the CLI** also covers other non-desktop hosts, such as IDE extensions. Loaded with `--plugin-dir` or `CLAUDE_CODE_PLUGIN_DIRS`, the key is `ide-ref` instead of `ide-ref@claude-ui-mods`.
+A change applies to every open session within a few seconds. Where it's off, ide-ref shows no band, handles no shortcut and doesn't connect to the IDE; `/ide-ref settings` is still there to turn it back on. The CLI setting also covers other non-desktop hosts, such as IDE extensions.
 
 ## How it works
 
@@ -51,7 +53,7 @@ The IDE plugin runs a local WebSocket server per project window (`~/.claude/ide/
 
 ## Known limitations
 
-- **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. If you use the IDE's Claude terminal, turning off **Run in the CLI** keeps those sessions from connecting at all. If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
+- **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. If you use the IDE's Claude terminal, `/ide-ref cli off` keeps those sessions from connecting at all. If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
 - The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i (desktop app) replaces it.
 - The plugin's protocol is undocumented and the mod API is early access; either may change.
 

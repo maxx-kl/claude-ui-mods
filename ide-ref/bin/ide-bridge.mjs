@@ -6,9 +6,11 @@
 //   {file: null}                              nothing to show
 //   {status: string | null}                   a hint for the status line, or clear it
 //
-// Usage: node ide-bridge.mjs [state file]   ("off" in the state file ends us)
+// Usage: node ide-bridge.mjs [state file] [settings file] [host]
+//   "off" in the state file ends us, as does false for our host ("desktop" or
+//   "cli") in the settings file's JSON.
 // No dependencies, and no global WebSocket (Node < 22 lacks one).
-import { execFile, execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -16,6 +18,8 @@ import { fileURLToPath } from 'node:url'
 
 const DIR = `${process.env.HOME}/.claude/ide`
 const STATE = process.argv[2]
+const SETTINGS = process.argv[3]
+const HOST = process.argv[4]
 const SCAN_MS = 2000
 const THROTTLE_MS = 150
 const CONNECT_TIMEOUT_MS = 5000
@@ -332,12 +336,27 @@ const scan = () => {
 // The window shown is the IDE's front one: the plugin sends nothing when the
 // person switches windows. macOS only, and it needs Accessibility access for
 // the app that runs us; without it the latest event from any window shows.
+// Detached: its own session, off the terminal, so a terminal that titles its
+// window after the foreground process (Terminal.app) doesn't flash osascript
+// every poll. spawn, since execFile drops the detached option.
 const run = (cmd, args) =>
-  new Promise((resolve, reject) =>
-    execFile(cmd, args, { timeout: 3000 }, (err, stdout, stderr) =>
-      err ? reject(new Error(stderr.trim() || err.message)) : resolve(stdout.trim()),
-    ),
-  )
+  new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => (stdout += chunk))
+    child.stderr.on('data', chunk => (stderr += chunk))
+    const timer = setTimeout(() => child.kill(), 3000)
+    child.on('error', err => {
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on('close', (code, signal) => {
+      clearTimeout(timer)
+      if (code === 0) resolve(stdout.trim())
+      else reject(new Error(stderr.trim() || `${cmd} exited with ${signal ?? code}`))
+    })
+  })
 
 const systemEvents = query => run('osascript', ['-e', `tell application "System Events" to get ${query}`])
 
@@ -422,6 +441,17 @@ const leave = () => {
 process.on('SIGTERM', leave)
 process.on('SIGINT', leave)
 
+// A settings file being written, or written by hand with a typo, keeps us on:
+// the mod reads it the same way, so it would only start us again.
+const isHostOff = () => {
+  if (!SETTINGS || !HOST || !fs.existsSync(SETTINGS)) return false
+  try {
+    return JSON.parse(fs.readFileSync(SETTINGS, 'utf8'))?.[HOST] === false
+  } catch {
+    return false
+  }
+}
+
 // Leave with the session that started us, when this file changes (the mod
 // restarts us; its hot reload covers only hooks/), and when turned off.
 const parent = process.ppid
@@ -430,7 +460,7 @@ setInterval(() => {
   try {
     const isStale = process.ppid !== parent || !isAlive(parent) || fs.statSync(SELF).mtimeMs !== builtAt
     const isOff = STATE !== undefined && fs.existsSync(STATE) && fs.readFileSync(STATE, 'utf8').trim() === 'off'
-    if (isStale || isOff) leave()
+    if (isStale || isOff || isHostOff()) leave()
   } catch {
     leave() // this file was moved or deleted
   }

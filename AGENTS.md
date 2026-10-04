@@ -47,7 +47,8 @@ Edits under `hooks/` hot-reload. ide-ref's bridge restarts itself when `bin/ide-
 - **Helper processes have no dependencies.** `bin/*.mjs` run on the user's Node 18+ with no `node_modules`: Node built-ins only, and no global `WebSocket` (Node < 22 lacks one).
 - **Mod state** lives in atoms keyed `{ plugin: '<mod>', key }`, declared in `types/index.d.ts` under `declare module 'claude-code' { interface PluginState { ... } }`.
 - **Platform:** ide-ref's window tracking and IDE button use macOS (`lsappinfo`, `osascript`/System Events, `open`). Elsewhere it must still work, following selections only. Keep that fallback.
-- **Host:** the ⌥i, Space shortcut works in the desktop app only, not the CLI. Desktop sessions are told apart by `CLAUDE_CODE_ENTRYPOINT=claude-desktop`; the `desktop` and `cli` options in `userConfig` turn the whole mod off per host.
+- **Host:** the ⌥i, Space shortcut works in the desktop app only, not the CLI. Desktop sessions are told apart by `CLAUDE_CODE_ENTRYPOINT=claude-desktop`; anything else counts as the CLI. Where ide-ref runs per host lives in `~/.claude/ide-ref.json` (`{ "desktop": bool, "cli": bool }`), not `userConfig`: a mod can't change its own options from a session, since `$.config.list()` returns no plugin rows in the desktop app or `-p`. The mod's restart loop and the bridge both poll that file, so a change reaches every open session within seconds; `/ide-ref` stays registered while off, as the way back on.
+- **Testing from a desktop session:** a `claude -p` started from here inherits `CLAUDE_CODE_ENTRYPOINT=claude-desktop` and counts as the desktop app. `unset CLAUDE_CODE_ENTRYPOINT` to test the CLI path.
 - **Docs follow behaviour:** when a change affects what users see, update the mod's README (usage, requirements, known limitations) in the same change.
 
 ## Adding a mod
@@ -62,6 +63,7 @@ Edits under `hooks/` hot-reload. ide-ref's bridge restarts itself when `bin/ide-
 - **Semver per mod**, kept in **two places that must match**: `<mod>/.claude-plugin/plugin.json` and that mod's entry in `.claude-plugin/marketplace.json`. Claude Code compares versions to offer updates, so a change without a bump never reaches installed users.
 - **While on 0.x:** fixes bump the patch version (0.1.x), and changes users notice bump the minor version (0.2.0). For a mod, that means its commands, inserted text formats, shortcuts or requirements.
 - **1.0.0** once a mod has run on other people's machines without breaking.
+- Before the first push, versions stay at 0.1.0.
 
 ## Git
 

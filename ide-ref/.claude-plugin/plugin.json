@@ -7,19 +7,5 @@
   "repository": "https://github.com/maxx-kl/claude-ui-mods",
   "license": "MIT",
   "keywords": ["jetbrains", "webstorm", "ide", "reference", "mod"],
-  "types": "./types/index.d.ts",
-  "userConfig": {
-    "desktop": {
-      "type": "boolean",
-      "title": "Run in the desktop app",
-      "description": "Show the band and connect to the IDE in Claude desktop app sessions",
-      "default": true
-    },
-    "cli": {
-      "type": "boolean",
-      "title": "Run in the CLI",
-      "description": "Show the band and connect to the IDE in terminal sessions (claude) and other non-desktop hosts",
-      "default": true
-    }
-  }
+  "types": "./types/index.d.ts"
 }

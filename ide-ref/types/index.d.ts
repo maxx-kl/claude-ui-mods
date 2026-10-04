@@ -15,6 +15,6 @@ export type IdeRef = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'ide-ref': { current: IdeRef | null; isHidden: boolean }
+    'ide-ref': { current: IdeRef | null; isHidden: boolean; isHostOff: boolean }
   }
 }

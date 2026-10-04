@@ -5,14 +5,26 @@ import type { IdeRef } from '../types'
 
 const current = atom({ plugin: 'ide-ref', key: 'current' } as const, null)
 const isHidden = atom({ plugin: 'ide-ref', key: 'isHidden' } as const, false)
+// The settings file turns this session's host off.
+const isHostOff = atom({ plugin: 'ide-ref', key: 'isHostOff' } as const, false)
 
 const COMMAND = 'ide-ref'
+const SETTINGS_PANE = 'ide-ref-settings'
+const HOSTS = [
+  { field: 'desktop', label: 'Desktop app' },
+  { field: 'cli', label: 'CLI' },
+] as const
+type Host = (typeof HOSTS)[number]['field']
 const RESTART_MS = 3000
 // "on" or "off", shared by every session and its bridge, which leaves the IDE
 // on "off". The Claude Code plugin's button and shortcut open a Claude
 // terminal only while no client at all is connected to it; otherwise they try
 // to focus one, and do nothing.
 const STATE_FILE = '.claude/ide-ref.state'
+// Where ide-ref runs, { "desktop": bool, "cli": bool }, shared the same way:
+// a bridge leaves the IDE when its host is turned off. Not userConfig: a mod
+// cannot change its own options from a session (no /config rows reach it).
+const SETTINGS_FILE = '.claude/ide-ref.json'
 // Option+I: the desktop app keeps Cmd/Ctrl chords that type nothing, so only
 // typed text reaches prompt.edit. On the US and ABC layouts Option+I is the
 // circumflex dead key ('ˆ', U+02C6, committed by the next key); other layouts
@@ -49,9 +61,38 @@ const setHidden = async ($: EngineInterface, hide: boolean) => {
 }
 
 // The desktop app starts its sessions with this entrypoint; the CLI, IDE
-// extensions and SDK hosts use others. Known at session.start, before any
-// surface attaches.
-const isDesktop = async ($: EngineInterface) => (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) === 'claude-desktop'
+// extensions and SDK hosts use others, and count as the CLI.
+const hostOf = async ($: EngineInterface): Promise<Host> =>
+  (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) === 'claude-desktop' ? 'desktop' : 'cli'
+
+const labelOf = (host: Host) => HOSTS.find(one => one.field === host)?.label ?? host
+
+const settingsFile = async ($: EngineInterface) => `${await $.env.get('HOME')}/${SETTINGS_FILE}`
+
+// A host that is unset, or a file that is missing or unreadable, counts as on.
+const readSettings = async ($: EngineInterface): Promise<Record<Host, boolean>> => {
+  try {
+    const saved = JSON.parse(await $.fs.read(await settingsFile($)))
+    return { desktop: saved?.desktop !== false, cli: saved?.cli !== false }
+  } catch {
+    return { desktop: true, cli: true }
+  }
+}
+
+// Brings this session in line with the settings file.
+const syncHostOff = async ($: EngineInterface) => {
+  const off = !(await readSettings($))[await hostOf($)]
+  if (off !== (await read($, isHostOff))) await update($, isHostOff, () => off)
+  return off
+}
+
+// Returns the reply to show.
+const setHost = async ($: EngineInterface, host: Host, on: boolean) => {
+  const settings = { ...(await readSettings($)), [host]: on }
+  await $.fs.write(await settingsFile($), `${JSON.stringify(settings, null, 2)}\n`)
+  await syncHostOff($)
+  return `${labelOf(host)}: ${on ? 'on' : 'off'}.`
+}
 
 // The desktop app's PATH may lack nvm or Homebrew; ask a login shell.
 const findNode = async ($: EngineInterface) => {
@@ -63,11 +104,12 @@ const findNode = async ($: EngineInterface) => {
   return 'node'
 }
 
-// Runs bin/ide-bridge.mjs while ide-ref is on, restarting it when it ends; a
-// change from another session is picked up within RESTART_MS.
+// Runs bin/ide-bridge.mjs while ide-ref is on and its host is, restarting it
+// when it ends; a change from another session is picked up within RESTART_MS.
 const runBridge = async ($: EngineInterface) => {
   const node = await findNode($)
   const bridge = `${$.plugin.root}/bin/ide-bridge.mjs`
+  const argv = [node, bridge, await stateFile($), await settingsFile($), await hostOf($)]
   let isError = false
   const fail = (message: string) => {
     isError = true
@@ -75,13 +117,15 @@ const runBridge = async ($: EngineInterface) => {
   }
 
   for (;;) {
-    if (await syncHidden($)) {
+    // Both run each time: the band follows either file.
+    const [isOffHere, isOffEverywhere] = [await syncHostOff($), await syncHidden($)]
+    if (isOffHere || isOffEverywhere) {
       await wait($, RESTART_MS)
       continue
     }
     let buffer = ''
     try {
-      for await (const { stream, text } of $.process.spawn({ argv: [node, bridge, await stateFile($)] })) {
+      for await (const { stream, text } of $.process.spawn({ argv })) {
         if (stream === 'stderr') {
           fail(text.trim().split('\n').pop() ?? '')
           continue
@@ -161,23 +205,19 @@ const activate = async ($: EngineInterface, sel: IdeRef) => {
   }
 }
 
-export const register: Register = (on, options) => {
-  // Off for this kind of session (the desktop and cli options): no command,
-  // band, shortcut or IDE connection. Unset counts as on.
-  let isEnabled = false
-
+export const register: Register = on => {
+  // A host turned off in the settings file gets no band, shortcut or IDE
+  // connection; /ide-ref stays, so its settings can turn it back on.
   on('session.start', async ($, e, next) => {
-    const desktop = await isDesktop($)
-    isEnabled = (desktop ? options.desktop : options.cli) !== false
-    if (!isEnabled) return next(e)
-
+    const host = await hostOf($)
+    await syncHostOff($)
     await syncHidden($)
     // One line: the typeahead shows a paragraph break as a space. ⌥i, Space
     // works in the desktop app only, so the tip is shown there alone.
     await $.command.register({
       name: COMMAND,
-      description: `Show or hide the JetBrains IDE file reference band (on | off; no argument toggles)${desktop ? '. Tip: ⌥i, Space inserts ref (US/ABC layout)' : ''}`,
-      argumentHint: '[on|off]',
+      description: `Show or hide the JetBrains IDE file reference band (on | off; no argument toggles), or choose where it runs (settings)${host === 'desktop' ? '. Tip: ⌥i, Space inserts ref (US/ABC layout)' : ''}`,
+      argumentHint: '[on|off|settings]',
       immediate: true,
     })
     void runBridge($)
@@ -187,7 +227,21 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: COMMAND }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
-    if (!['', 'on', 'off', 'show', 'hide'].includes(arg)) return { text: 'Usage: /ide-ref [on|off]' }
+    if (arg === 'settings') {
+      // The pane is the whole answer: no transcript line.
+      await $.ui.open({ id: SETTINGS_PANE, title: 'ide-ref settings' })
+      return {}
+    }
+    const [field, value] = arg.split(/\s+/)
+    if ((field === 'desktop' || field === 'cli') && (value === 'on' || value === 'off')) {
+      return { text: await setHost($, field, value === 'on') }
+    }
+    if (await syncHostOff($)) {
+      return { text: `Off in the ${labelOf(await hostOf($))}. /ide-ref settings to turn it on.` }
+    }
+    if (!['', 'on', 'off', 'show', 'hide'].includes(arg)) {
+      return { text: 'Usage: /ide-ref [on|off|settings], /ide-ref desktop|cli on|off' }
+    }
     const hide = arg === 'off' || arg === 'hide' || (arg === '' && !(await isOff($)))
     await setHidden($, hide)
 
@@ -199,7 +253,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.edit', async ($, e, next) => {
-    if (!isEnabled || e.inputText !== TRIGGER) return next(e)
+    if (e.inputText !== TRIGGER || (await read($, isHostOff))) return next(e)
     const sel = await read($, current)
     if (sel === null) return next(e)
 
@@ -214,11 +268,14 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const sel = await read($, current)
-    if (!isEnabled || e.props.hasSurvey || sel === null || (await read($, isHidden))) return next(e)
+    if (e.props.hasSurvey || sel === null || (await read($, isHidden)) || (await read($, isHostOff))) return next(e)
 
     const lines = lineRange(sel)
-    // The project shows only when the file is outside the session's directory.
-    const project = under(sel.file, await $.session.cwd()) === undefined ? sel.project?.split('/').pop() : undefined
+    // The project shows unless the session works inside it: a session in a
+    // parent folder (~) holds every project, and the file alone is ambiguous.
+    const cwd = await $.session.cwd()
+    const isInProject = sel.project === cwd || under(cwd, sel.project) !== undefined
+    const project = sel.project && !isInProject ? sel.project.split('/').pop() : undefined
     const name = sel.file.split('/').pop() ?? sel.file
     // Non-breaking: the desktop collapses ordinary runs of spaces.
     const gap = '  '
@@ -246,6 +303,29 @@ export const register: Register = (on, options) => {
         </Box>
         <Box flexShrink={0}>
           <Button key="insert" label="Insert ref" onPress={() => void insert($, sel)} />
+        </Box>
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: SETTINGS_PANE }, async ($, e) => {
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const settings = await readSettings($)
+    const here = labelOf(await hostOf($))
+
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>Where ide-ref runs. This session: {here}.</Text>
+        {/* No surface draws a checkbox; a button with a box glyph stands in. */}
+        {HOSTS.map(({ field, label }) => (
+          <Button
+            key={field}
+            label={`${settings[field] ? '☑' : '☐'} ${label}`}
+            onPress={() => void setHost($, field, !settings[field]).then(() => $.ui.invalidate('ui.render'))}
+          />
+        ))}
+        <Box marginTop={1}>
+          <Button key="close" label="Close" role="dismiss" onPress={() => void $.ui.close({ id: SETTINGS_PANE })} />
         </Box>
       </Box>
     )
