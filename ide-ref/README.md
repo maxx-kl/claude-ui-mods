@@ -1,0 +1,45 @@
+# ide-ref
+
+A Claude Code mod that shows the file and lines selected in your JetBrains IDE above the prompt, and inserts them as a reference.
+
+```
+[WebStorm]  intelliflow  text-renderer.component.ts:55-62          [Insert ref]
+```
+
+- **Insert ref**, or **⌥i then Space** in the prompt (US/ABC layout), inserts `[src/app/x.ts:55-62]` at the cursor: relative to the session's folder when the file is inside it, absolute otherwise. Lines only when something is selected.
+- **WebStorm** (the IDE's name) brings the IDE forward.
+- The project name shows when the file is outside the session's folder.
+- Follows every project window of every running JetBrains IDE: the band shows the window you used last.
+- `/ide-ref [on|off]` shows or hides the band; no argument toggles. Off also disconnects from the IDE.
+
+## Requirements
+
+- macOS (window tracking, the ⌥i shortcut and the IDE button use macOS; elsewhere the band follows selections only)
+- A JetBrains IDE with the [Claude Code plugin](https://code.claude.com/docs/en/jetbrains) (tested with 0.1.14-beta, WebStorm 2026.2)
+- Node.js 18 or later, found through your login shell
+- Claude Code with function hooks (mods); tested with 2.1.286
+
+## Install
+
+```bash
+claude plugin marketplace add maxx-kl/claude-mods
+```
+```bash
+claude plugin install ide-ref@claude-mods
+```
+
+On first use macOS asks to let Claude control your computer (Accessibility): that lets the band follow the IDE window you switch to. Without it the band shows the latest selection from any window.
+
+## How it works
+
+The IDE plugin runs a local WebSocket server per project window (`~/.claude/ide/<port>.lock`) and pushes `selection_changed` events to connected clients; the CLI's `/ide` uses the same channel. `bin/ide-bridge.mjs` connects to every window, keeps each one's last selection, picks the IDE's front window, and prints one JSON line per change; `hooks/register.tsx` draws the band from those lines.
+
+## Known limitations
+
+- **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
+- The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i replaces it.
+- The plugin's protocol is undocumented and the mod API is early access; either may change.
+
+## Development
+
+Load it from a checkout with `claude --plugin-dir ./ide-ref`; `claude plugin validate ./ide-ref` checks it. Edits to `hooks/` hot-reload; the bridge restarts itself when `bin/ide-bridge.mjs` changes.

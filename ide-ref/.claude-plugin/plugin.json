@@ -1,0 +1,11 @@
+{
+  "name": "ide-ref",
+  "version": "0.1.0",
+  "description": "Shows the active JetBrains IDE file and selection above the Claude Code prompt and inserts it as a reference",
+  "author": { "name": "Maksim Klimenko" },
+  "homepage": "https://github.com/maxx-kl/claude-mods/tree/main/ide-ref",
+  "repository": "https://github.com/maxx-kl/claude-mods",
+  "license": "MIT",
+  "keywords": ["jetbrains", "webstorm", "ide", "reference", "mod"],
+  "types": "./types/index.d.ts"
+}

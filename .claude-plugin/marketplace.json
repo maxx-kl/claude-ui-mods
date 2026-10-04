@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "claude-mods",
+  "description": "Mods for Claude Code (plugins of function hooks)",
+  "owner": { "name": "Maksim Klimenko" },
+  "plugins": [
+    {
+      "name": "ide-ref",
+      "description": "Shows the active JetBrains IDE file and selection above the Claude Code prompt and inserts it as a reference",
+      "version": "0.1.0",
+      "source": "./ide-ref",
+      "category": "development"
+    }
+  ]
+}

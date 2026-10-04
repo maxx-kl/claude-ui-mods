@@ -1,0 +1,6 @@
+# Type declarations Claude Code generates for the build it runs
+.claude-plugin/types/
+.claude/types/
+node_modules/
+.DS_Store
+.idea/
