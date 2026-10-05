@@ -1,9 +1,11 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderNode } from 'claude-code'
+import type { EngineInterface, Register, RenderInput, RenderNode } from 'claude-code'
 
-import type { BridgeState, IdeConnections, IdeRef } from '../types'
+import type { BridgeState, IdeConnections, IdeRef, IdeWindow } from '../types'
 
 const current = atom({ plugin: 'ide-ref', key: 'current' } as const, null)
+// The IDE window shown, when it has nothing selected yet.
+const frontWindow = atom({ plugin: 'ide-ref', key: 'frontWindow' } as const, null)
 const isHidden = atom({ plugin: 'ide-ref', key: 'isHidden' } as const, false)
 // The settings file turns this session's host off.
 const isHostOff = atom({ plugin: 'ide-ref', key: 'isHostOff' } as const, false)
@@ -51,7 +53,11 @@ const TRIGGER = 'ˆ'
 // trailing space; check the box again this long after.
 const SETTLE_MS = 80
 
-type BridgeLine = Partial<IdeRef> & { file?: string | null; status?: string | null } & Partial<IdeConnections>
+type BridgeLine = Omit<Partial<IdeRef>, 'file'> & {
+  file?: string | null
+  fromTitle?: boolean
+  status?: string | null
+} & Partial<IdeConnections>
 type NodeFound = { path: string; version: string }
 
 const wait = ($: EngineInterface, ms: number) => new Promise<void>(resolve => $.clock.after(ms, resolve))
@@ -244,6 +250,13 @@ const runBridge = async ($: EngineInterface) => {
     setStatus('error', message.slice(0, 80))
     await setBridge({ state: 'failed', error: message })
   }
+  // What the band shows goes with the bridge only when it can't come back
+  // (off, no Node.js); a restart keeps it, see `kept`.
+  const forget = async () => {
+    await update($, current, () => null)
+    await update($, frontWindow, () => null)
+    await update($, connections, () => null)
+  }
   // Found once and kept: the shells may take a second. Looked up again when
   // starting it fails.
   let node: NodeFound | undefined
@@ -256,6 +269,7 @@ const runBridge = async ($: EngineInterface) => {
     if (isOffHere || isOffEverywhere || isAway) {
       setStatus('error', undefined)
       await setBridge({ state: isAway ? 'headless' : 'off', error: undefined })
+      await forget()
       await wait($, RESTART_MS)
       continue
     }
@@ -263,12 +277,17 @@ const runBridge = async ($: EngineInterface) => {
     if (!node) {
       await fail(NODE_MISSING)
       await setBridge({ node: undefined, nodeVersion: undefined })
+      await forget()
       await wait($, NODE_RETRY_MS)
       continue
     }
     await setBridge({ state: 'running', node: node.path, nodeVersion: node.version, error: undefined })
     let buffer = ''
     let isStarted = false
+    // The selection a previous bridge showed (this file changed, or a hot
+    // reload): the plugin resends nothing on connect, so a new bridge knows
+    // less. Kept until the IDE says something new.
+    let kept = await read($, current)
     // Runs while every window found is failing; cancelled once one isn't.
     let failing: { cancel: () => void } | undefined
     let report: IdeConnections | null = null
@@ -316,9 +335,19 @@ const runBridge = async ($: EngineInterface) => {
             await setBridge({ state: 'running', error: undefined })
           }
           if (msg.connections) {
-            const { connections: found, locks = 0, skipped = { vscode: 0, dead: 0, invalid: 0 } } = msg
-            report = { connections: found, locks, skipped }
+            const { connections: found, locks = 0, skipped = { vscode: 0, dead: 0, invalid: 0 }, front } = msg
+            report = { connections: found, locks, skipped, ...(front ? { front } : {}) }
             await update($, connections, () => report)
+            // A window gone (the IDE quit, maybe while the bridge restarted) or
+            // refusing us: what it showed goes too, kept or not. Connecting
+            // keeps it, so a restart doesn't blank the band.
+            const ports = new Set(found.filter(c => c.state !== 'failed').map(c => c.port))
+            const isGone = (w: { port?: string } | null) => !!w?.port && !ports.has(w.port)
+            if (isGone(await read($, current))) {
+              kept = null
+              await update($, current, () => null)
+            }
+            if (isGone(await read($, frontWindow))) await update($, frontWindow, () => null)
             watchFailures()
             continue
           }
@@ -327,8 +356,15 @@ const runBridge = async ($: EngineInterface) => {
             await setBridge({ hint: msg.status ?? undefined })
             continue
           }
-          const { ide, app, project, file, start, end } = msg
-          await update($, current, () => (file ? { ide, app, project, file, start, end } : null))
+          const { ide, app, project, port, file, start, end, fromTitle } = msg
+          // Its window with nothing selected, or the same file read off the
+          // window title (no lines): what the new bridge doesn't know yet. A
+          // caret event, lines or not, is new.
+          const isLess = !file ? !!ide : fromTitle && file === kept?.file
+          if (kept && port === kept.port && isLess) continue
+          kept = null
+          await update($, current, () => (file ? { ide, app, project, port, file, start, end } : null))
+          await update($, frontWindow, () => (file || !ide ? null : { ide, app, project, port }))
         }
       }
     } catch (err) {
@@ -338,6 +374,7 @@ const runBridge = async ($: EngineInterface) => {
       // fails too.
       if (!isStarted && /ENOENT|EACCES|not found/i.test(message)) {
         await fail(`couldn't start Node.js at ${node.path}; looking for another`)
+        await forget()
         node = undefined
         if (isNodeSuspect) await wait($, NODE_RETRY_MS - RESTART_MS)
         isNodeSuspect = true
@@ -350,8 +387,6 @@ const runBridge = async ($: EngineInterface) => {
     setStatus('connect', undefined)
     setStatus('hint', undefined)
     await setBridge({ hint: undefined })
-    await update($, connections, () => null)
-    await update($, current, () => null)
     await wait($, RESTART_MS)
   }
 }
@@ -390,10 +425,10 @@ const ensureSpaceAfter = async ($: EngineInterface, ref: string) => {
 }
 
 // Brings the IDE forward (macOS shows its last used window).
-const activate = async ($: EngineInterface, sel: IdeRef) => {
-  const ide = sel.ide ?? 'IDE'
+const activate = async ($: EngineInterface, target: IdeWindow) => {
+  const ide = target.ide ?? 'IDE'
   try {
-    const { exitCode, stderr } = await $.process.run(sel.app ? ['open', sel.app] : ['open', '-a', ide])
+    const { exitCode, stderr } = await $.process.run(target.app ? ['open', target.app] : ['open', '-a', ide])
     if (exitCode !== 0) $.ui.toast(`Could not open ${ide}: ${stderr.trim().slice(0, 80)}`)
   } catch (err) {
     $.ui.toast(`Could not open ${ide}: ${String(err).slice(0, 80)}`)
@@ -403,6 +438,34 @@ const activate = async ($: EngineInterface, sel: IdeRef) => {
 const tilde = (path: string, home?: string) => (home && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path)
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
+
+// "WebStorm", "WebStorm and PyCharm", "WebStorm, PyCharm and GoLand".
+const listOf = (names: string[]) =>
+  names.length < 2 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+
+const WAITING_HINT = 'click into an editor to reference it'
+
+// The band before any selection: an IDE window is connected, nothing chosen in
+// it yet. Undefined while no window is (nothing to wait for; a failing one is
+// the status line's).
+type Waiting = { target: IdeWindow; text: string }
+
+const waitingFor = (report: IdeConnections | null, shown: IdeWindow | null): Waiting | undefined => {
+  const connected = (report?.connections ?? []).filter(c => c.state === 'connected')
+  if (!connected.length) return undefined
+  const ides = [...new Set(connected.map(c => c.ide ?? 'IDE'))]
+  // The window shown, while it's still connected; it names its project.
+  const window = shown && connected.some(c => c.port === shown.port) ? shown : null
+  const target: IdeWindow = window ?? report?.front ?? { ide: ides[0] }
+  const what = window?.project
+    ? window.project.split('/').pop()
+    : ides.length > 1
+      ? `${listOf(ides)} connected`
+      : connected.length > 1
+        ? `${plural(connected.length, 'window')} connected`
+        : 'connected'
+  return { target, text: `${what} · ${WAITING_HINT}` }
+}
 
 // What the bridge found, or why nothing is connected.
 const connectionLines = async ($: EngineInterface, report: IdeConnections | null) => {
@@ -426,7 +489,7 @@ const connectionLines = async ($: EngineInterface, report: IdeConnections | null
     )
     if (dead) lines.push(`(${plural(dead, 'lock file')} in ~/.claude/ide from IDEs that have quit.)`)
   } else if (report.connections.some(c => c.state === 'connected') && (await read($, current)) === null) {
-    lines.push('Nothing to show yet: click into a file in the IDE.')
+    lines.push('Nothing to show yet: click into an editor in the IDE.')
   }
   return lines
 }
@@ -457,12 +520,74 @@ const statusReport = async ($: EngineInterface) => {
   return lines.join('\n')
 }
 
-// What next(e) holds when no other mod draws a band: an empty Box.
+// What next(e) holds when no other mod draws a band: an empty Box, or core's
+// own { type: 'engine' } node, which the engine draws (as nothing) and which
+// isBlank doesn't count as blank.
 const isBlank = (node: RenderNode | null | undefined): boolean =>
   node == null ||
   (typeof node === 'string'
     ? node.trim() === ''
     : (node.type === 'Box' || node.type === 'Text') && (node.children ?? []).every(isBlank))
+
+// Non-breaking: the desktop collapses ordinary runs of spaces.
+const GAP = '\u00a0\u00a0'
+
+// The band with a selection: the IDE, [project,] file:lines, Insert ref.
+const selectionRow = async ($: EngineInterface, e: RenderInput<'AbovePrompt'>, sel: IdeRef) => {
+  const lines = lineRange(sel)
+  // The project shows unless the session works inside it: a session in a
+  // parent folder (~) holds every project, and the file alone is ambiguous.
+  const cwd = await $.session.cwd()
+  const isInProject = sel.project === cwd || under(cwd, sel.project) !== undefined
+  const project = sel.project && !isInProject ? sel.project.split('/').pop() : undefined
+  const name = sel.file.split('/').pop() ?? sel.file
+  const { Box, Button, Text } = $.ui.resolve(e)
+
+  return (
+    <Box flexDirection="row" width="100%">
+      <Box flexShrink={0}>
+        <Button key="ide" label={sel.ide ?? 'IDE'} onPress={() => void activate($, sel)} />
+      </Box>
+      <Box flexDirection="row" flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+        {project ? (
+          <Box flexShrink={0}>
+            <Text color="suggestion">
+              {GAP}
+              {project}
+            </Text>
+          </Box>
+        ) : null}
+        <Text wrap="truncate">
+          {GAP}
+          {name}
+          {lines ? `:${lines}` : ''}
+        </Text>
+      </Box>
+      <Box flexShrink={0}>
+        <Button key="insert" label="Insert ref" onPress={() => void insert($, sel)} />
+      </Box>
+    </Box>
+  )
+}
+
+// The band before a selection: the IDE used last, and what we wait for.
+const waitingRow = ($: EngineInterface, e: RenderInput<'AbovePrompt'>, waiting: Waiting) => {
+  const { Box, Button, Text } = $.ui.resolve(e)
+
+  return (
+    <Box flexDirection="row" width="100%">
+      <Box flexShrink={0}>
+        <Button key="ide" label={waiting.target.ide ?? 'IDE'} onPress={() => void activate($, waiting.target)} />
+      </Box>
+      <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+        <Text dimColor wrap="truncate">
+          {GAP}
+          {waiting.text}
+        </Text>
+      </Box>
+    </Box>
+  )
+}
 
 export const register: Register = on => {
   // A host turned off in the settings file gets no band, shortcut or IDE
@@ -531,50 +656,19 @@ export const register: Register = on => {
   // The band is one instance for every mod: ours is a row under whatever the
   // hooks after us draw, so neither hides the other.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey || (await read($, isHidden)) || (await read($, isHostOff))) return next(e)
     const sel = await read($, current)
-    if (e.props.hasSurvey || sel === null || (await read($, isHidden)) || (await read($, isHostOff))) return next(e)
+    const waiting = sel ? undefined : waitingFor(await read($, connections), await read($, frontWindow))
+    const row = sel ? await selectionRow($, e, sel) : waiting && waitingRow($, e, waiting)
+    if (!row) return next(e)
     const rest = await next(e)
-
-    const lines = lineRange(sel)
-    // The project shows unless the session works inside it: a session in a
-    // parent folder (~) holds every project, and the file alone is ambiguous.
-    const cwd = await $.session.cwd()
-    const isInProject = sel.project === cwd || under(cwd, sel.project) !== undefined
-    const project = sel.project && !isInProject ? sel.project.split('/').pop() : undefined
-    const name = sel.file.split('/').pop() ?? sel.file
-    // Non-breaking: the desktop collapses ordinary runs of spaces.
-    const gap = '  '
-    const { Box, Button, Text } = $.ui.resolve(e)
-
-    const row = (
-      <Box flexDirection="row" width="100%">
-        <Box flexShrink={0}>
-          <Button key="ide" label={sel.ide ?? 'IDE'} onPress={() => void activate($, sel)} />
-        </Box>
-        <Box flexDirection="row" flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
-          {project ? (
-            <Box flexShrink={0}>
-              <Text color="suggestion">
-                {gap}
-                {project}
-              </Text>
-            </Box>
-          ) : null}
-          <Text wrap="truncate">
-            {gap}
-            {name}
-            {lines ? `:${lines}` : ''}
-          </Text>
-        </Box>
-        <Box flexShrink={0}>
-          <Button key="insert" label="Insert ref" onPress={() => void insert($, sel)} />
-        </Box>
-      </Box>
-    )
     if (isBlank(rest)) return row
+    const { Box } = $.ui.resolve(e)
 
+    // No size, overflow, display or position props here: the engine refuses
+    // its own node (rest may be one) under a Box that has them.
     return (
-      <Box flexDirection="column" width="100%">
+      <Box flexDirection="column">
         {rest}
         {row}
       </Box>

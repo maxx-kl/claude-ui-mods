@@ -1,17 +1,22 @@
 // Follows the editor of every JetBrains IDE window through the Claude Code
 // JetBrains plugin's local sockets (~/.claude/ide/<port>.lock) and prints one
 // JSON line per change:
-//   {ide, app, project, file, start?, end?}  the shown window's file (lines only
-//                                             when something is selected, 1-based)
-//   {file: null}                              nothing to show
+//   {ide, app, project, port, file, start?, end?, fromTitle?}
+//                                             the shown window's file (lines only
+//                                             when something is selected, 1-based;
+//                                             fromTitle when read off the window
+//                                             title, which has no lines)
+//   {file: null, ide?, app?, project?, port?}  nothing to show; with the window
+//                                             shown when it has no selection yet
 //   {status: string | null}                   a hint for the status line, or clear it
-//   {connections, locks, skipped}             what we found and how connecting went,
+//   {connections, locks, skipped, front?}     what we found and how connecting went,
 //                                             on every change:
 //     connections: [{ide, project, port, state, error?}], one per JetBrains
 //       window; state "connecting" | "connected" | "failed" (error says why;
 //       a failed one is retried and stays "failed" until it connects)
 //     locks: lock files found; skipped: {vscode, dead, invalid}, those left
 //       out (VS Code-based editors, IDEs that have quit, unreadable or not ws)
+//     front: {ide, app}, the IDE used last, of the connected ones
 //
 // Usage: node ide-bridge.mjs [state file] [settings file] [host]
 //   "off" in the state file ends us, as does false for our host ("desktop",
@@ -220,7 +225,22 @@ const appOf = pid => {
   return appPaths.get(pid)
 }
 
-const describe = (lock, file) => ({ ide: lock.ideName, app: appOf(lock.pid), project: projectFor(file, lock), file })
+const describe = (lock, file) => ({
+  ide: lock.ideName,
+  app: appOf(lock.pid),
+  project: projectFor(file, lock),
+  port: lock.port,
+  file,
+})
+
+// A window with nothing to show yet, for the band to name.
+const windowOf = lock => ({
+  file: null,
+  ide: lock.ideName,
+  app: appOf(lock.pid),
+  project: lock.workspaceFolders?.[0],
+  port: lock.port,
+})
 
 const toSelection = ({ filePath, selection }, lock) => {
   if (!filePath || !selection) return { file: null }
@@ -234,7 +254,7 @@ const toSelection = ({ filePath, selection }, lock) => {
 // One server per project window. By port: the connection, the window's last
 // selection, its title while it was the IDE's front window. `source` is the
 // port whose selection is shown; `activePid` the IDE process last used, of
-// several (WebStorm and PyCharm, say).
+// several (WebStorm and PyCharm, say); `frontPid` the one macOS has in front.
 const conns = new Map()
 const latest = new Map()
 const titles = new Map()
@@ -244,6 +264,7 @@ const failures = new Map()
 let found = { locks: [], total: 0, skipped: { vscode: 0, dead: 0, invalid: 0 } }
 let source
 let activePid
+let frontPid
 let isLeaving = false
 
 // Printed as is, not through emit: it isn't a selection, and mustn't replace one.
@@ -264,7 +285,13 @@ const report = () => {
       ...(state === 'failed' ? { error: failure.error } : {}),
     }
   })
-  const line = JSON.stringify({ connections, locks: found.total, skipped: found.skipped })
+  // The process trackFocus put in front, else the one that sent the last
+  // selection; its first connected window stands for it.
+  const frontLock = [frontPid, activePid]
+    .map(pid => found.locks.find(l => l.pid === pid && conns.get(l.port)?.isReady))
+    .find(Boolean)
+  const front = frontLock ? { ide: frontLock.ideName, app: appOf(frontLock.pid) } : undefined
+  const line = JSON.stringify({ connections, locks: found.total, skipped: found.skipped, ...(front ? { front } : {}) })
   if (line === lastReport) return
   lastReport = line
   process.stdout.write(`${line}\n`)
@@ -274,7 +301,8 @@ const show = port => {
   source = port
   const sel = latest.get(port)
   if (sel) return emit(sel)
-  emit({ file: null })
+  const conn = conns.get(port)
+  emit(conn ? windowOf(conn.lock) : { file: null })
   void fromTitle(port)
 }
 
@@ -289,7 +317,7 @@ const fromTitle = async port => {
     const res = await conn.call('tools/call', { name: 'get_all_opened_file_paths', arguments: {} })
     const paths = (res?.content ?? []).flatMap(c => (c.text ?? '').split('\n')).map(p => p.trim())
     const [file, ...others] = paths.filter(p => p.endsWith(`/${name}`))
-    if (file && !others.length && source === port && !latest.has(port)) emit(describe(conn.lock, file))
+    if (file && !others.length && source === port && !latest.has(port)) emit({ ...describe(conn.lock, file), fromTitle: true })
   } catch {}
 }
 
@@ -346,7 +374,10 @@ const connect = lock => {
       return answers.delete(m.id)
     }
     if (m.method === 'selection_changed') {
-      activePid = lock.pid
+      if (activePid !== lock.pid) {
+        activePid = lock.pid
+        report()
+      }
       latest.set(lock.port, toSelection(m.params ?? {}, lock))
       show(lock.port)
     }
@@ -365,7 +396,8 @@ const connect = lock => {
       if (!conn.isReady) failures.set(lock.port, { key: conn.key, error })
       if (!isLeaving) report()
     }
-    if (source === lock.port) {
+    // Not while leaving: a restarted bridge's mod keeps what we showed.
+    if (source === lock.port && !isLeaving) {
       source = undefined
       emit({ file: null })
     }
@@ -500,6 +532,10 @@ let deniedIn // the Privacy & Security pane last reported, while denied
 const trackFocus = async () => {
   try {
     const pid = await pickPid([...new Set([...conns.values()].map(c => c.lock.pid))])
+    if (frontPid !== pid) {
+      frontPid = pid
+      report()
+    }
     const title = pid === undefined ? undefined : await systemEvents(`name of front window of (first process whose unix id is ${pid})`)
     const match = title && [...conns].find(([, c]) => c.lock.pid === pid && isTitleOf(title, c))
     if (match) {

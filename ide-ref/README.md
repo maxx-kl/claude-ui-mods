@@ -11,6 +11,7 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 - **WebStorm** (the IDE's name) brings the IDE forward.
 - The project name shows unless the session runs in that project's folder (or one inside it).
 - Follows every project window of every running JetBrains IDE: the band shows the window you used last.
+- Before anything is selected, the band says which IDE is connected and waits: `[WebStorm]  2 windows connected · click into an editor to reference it`, or names the window's project when ide-ref knows which one is in front. The plugin sends nothing until the caret moves, so a session that just opened, or an IDE that just started, waits for a click in an editor. With no JetBrains IDE connected there's no band.
 - `/ide-ref [on|off]` shows or hides the band; no argument toggles. Off also disconnects from the IDE.
 - `/ide-ref status` says why the band isn't showing: whether ide-ref is on here, the Node.js it runs on, and each IDE window it's connected to, or why none is (no JetBrains IDE with the plugin running, only VS Code-based editors, a connection refused).
 - `/ide-ref settings` chooses where ide-ref runs: the desktop app, the CLI, IDE terminals (see [Settings](#settings)).
@@ -74,6 +75,7 @@ The status line stays quiet when no IDE is running: that's usually just the IDE 
 ## Known limitations
 
 - **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. IDE terminal sessions don't connect unless you turn them on in [Settings](#settings). If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
+- The IDE plugin has no way to ask for the current selection, only events when it changes: a session waits for the next click in an editor (or, on macOS with the permissions above, reads the file from the window title, without lines).
 - The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i (desktop app) replaces it.
 - VS Code and editors built on it (Cursor, Windsurf, VSCodium) aren't supported, and ide-ref leaves them alone: their Claude Code extension keeps one client per window, so ide-ref would take it from Claude Code running in their terminal.
 - The band above the prompt is one area for all mods. ide-ref draws its row below whatever the mods after it draw there, but a mod before it that draws its own band without including the others' still hides ide-ref's row.
@@ -81,4 +83,4 @@ The status line stays quiet when no IDE is running: that's usually just the IDE 
 
 ## Development
 
-Load it from a checkout with `claude --plugin-dir ./ide-ref`; `claude plugin validate ./ide-ref` checks it. Edits to `hooks/` hot-reload; the bridge restarts itself when `bin/ide-bridge.mjs` changes.
+Load it from a checkout with `claude --plugin-dir ./ide-ref`; `claude plugin validate ./ide-ref` checks it. Edits to `hooks/` hot-reload; the bridge restarts itself when `bin/ide-bridge.mjs` changes, and the band keeps its last selection across the restart.
