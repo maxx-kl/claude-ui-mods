@@ -5,6 +5,13 @@
 //                                             when something is selected, 1-based)
 //   {file: null}                              nothing to show
 //   {status: string | null}                   a hint for the status line, or clear it
+//   {connections, locks, skipped}             what we found and how connecting went,
+//                                             on every change:
+//     connections: [{ide, project, port, state, error?}], one per JetBrains
+//       window; state "connecting" | "connected" | "failed" (error says why;
+//       a failed one is retried and stays "failed" until it connects)
+//     locks: lock files found; skipped: {vscode, dead, invalid}, those left
+//       out (VS Code-based editors, IDEs that have quit, unreadable or not ws)
 //
 // Usage: node ide-bridge.mjs [state file] [settings file] [host]
 //   "off" in the state file ends us, as does false for our host ("desktop" or
@@ -57,17 +64,21 @@ class MiniSocket {
       this.socket = socket
       socket.on('data', chunk => this.read(chunk))
       socket.on('close', () => this.onclose?.())
-      socket.on('error', () => this.onerror?.())
+      socket.on('error', err => this.onerror?.(err.code ?? err.message))
       this.onopen?.()
       // Frames that arrived with the upgrade response.
       if (head.length) this.read(head)
     })
+    // No upgrade: a wrong token or a server that isn't the plugin's.
     req.on('response', res => {
       res.resume()
-      this.onerror?.()
+      this.onerror?.(`HTTP ${res.statusCode}${res.statusCode === 401 || res.statusCode === 403 ? ' (auth token rejected)' : ''}`)
     })
-    req.on('timeout', () => req.destroy())
-    req.on('error', () => this.onerror?.())
+    req.on('timeout', () => {
+      this.reason = 'timed out'
+      req.destroy()
+    })
+    req.on('error', err => this.onerror?.(this.reason ?? err.code ?? err.message))
     req.end()
   }
 
@@ -167,22 +178,27 @@ const emit = value => {
 // one per session, would take it from each other and from Claude Code itself.
 const isVsCode = lock => /visual studio code|cursor|windsurf|vscodium/i.test(lock.ideName ?? '')
 
+// The JetBrains windows to follow, and what was left out (for the report).
 const readLocks = () => {
+  const found = { locks: [], total: 0, skipped: { vscode: 0, dead: 0, invalid: 0 } }
   let files = []
   try {
     files = fs.readdirSync(DIR).filter(f => f.endsWith('.lock'))
   } catch {
-    return []
+    return found
   }
-  return files
-    .map(f => {
-      try {
-        return { ...JSON.parse(fs.readFileSync(`${DIR}/${f}`, 'utf8')), port: f.slice(0, -5) }
-      } catch {
-        return undefined
-      }
-    })
-    .filter(l => l && l.transport === 'ws' && !isVsCode(l) && isAlive(l.pid))
+  found.total = files.length
+  for (const f of files) {
+    let lock
+    try {
+      lock = { ...JSON.parse(fs.readFileSync(`${DIR}/${f}`, 'utf8')), port: f.slice(0, -5) }
+    } catch {}
+    if (!lock || lock.transport !== 'ws') found.skipped.invalid++
+    else if (isVsCode(lock)) found.skipped.vscode++
+    else if (!isAlive(lock.pid)) found.skipped.dead++
+    else found.locks.push(lock)
+  }
+  return found
 }
 
 const projectFor = (file, lock) =>
@@ -221,9 +237,37 @@ const toSelection = ({ filePath, selection }, lock) => {
 const conns = new Map()
 const latest = new Map()
 const titles = new Map()
+// By port: why the last try failed ({key, error}), kept across retries until
+// one connects.
+const failures = new Map()
+let found = { locks: [], total: 0, skipped: { vscode: 0, dead: 0, invalid: 0 } }
 let source
 let activePid
 let isLeaving = false
+
+// Printed as is, not through emit: it isn't a selection, and mustn't replace one.
+let lastReport = ''
+const report = () => {
+  if (isLeaving) return
+  const connections = found.locks.map(lock => {
+    const conn = conns.get(lock.port)
+    const isCurrent = conn?.key === `${lock.port}:${lock.authToken}`
+    const failure = failures.get(lock.port)
+    const isFailed = failure?.key === `${lock.port}:${lock.authToken}`
+    const state = isCurrent && conn.isReady ? 'connected' : isFailed ? 'failed' : 'connecting'
+    return {
+      ide: lock.ideName,
+      project: lock.workspaceFolders?.[0],
+      port: lock.port,
+      state,
+      ...(state === 'failed' ? { error: failure.error } : {}),
+    }
+  })
+  const line = JSON.stringify({ connections, locks: found.total, skipped: found.skipped })
+  if (line === lastReport) return
+  lastReport = line
+  process.stdout.write(`${line}\n`)
+}
 
 const show = port => {
   source = port
@@ -272,7 +316,8 @@ const connect = lock => {
     })
   }
   // Keyed by port and token: a restarted IDE may reuse a port with a new token.
-  conns.set(lock.port, { key: `${lock.port}:${lock.authToken}`, ws, lock, call })
+  const conn = { key: `${lock.port}:${lock.authToken}`, ws, lock, call, isReady: false }
+  conns.set(lock.port, conn)
 
   ws.onopen = () =>
     send({
@@ -290,6 +335,9 @@ const connect = lock => {
     if (m.method === 'ping') return send({ id: m.id, result: {} })
     if (m.id === 'init') {
       send({ method: 'notifications/initialized' })
+      conn.isReady = true
+      failures.delete(lock.port)
+      report()
       return markReady()
     }
     if (answers.has(m.id)) {
@@ -303,13 +351,18 @@ const connect = lock => {
     }
   }
   let isClosed = false
-  const drop = () => {
+  const drop = reason => {
     if (isClosed) return
     isClosed = true
     if (conns.get(lock.port)?.ws === ws) {
       conns.delete(lock.port)
       latest.delete(lock.port)
       titles.delete(lock.port)
+      // The plugin closes the socket on a token it doesn't accept, before the
+      // handshake; after it, a close is the window going away.
+      const error = typeof reason === 'string' ? reason : 'closed before the MCP handshake (auth token rejected?)'
+      if (!conn.isReady) failures.set(lock.port, { key: conn.key, error })
+      if (!isLeaving) report()
     }
     if (source === lock.port) {
       source = undefined
@@ -322,7 +375,11 @@ const connect = lock => {
 
 const scan = () => {
   if (isLeaving) return
-  const locks = readLocks()
+  found = readLocks()
+  const { locks } = found
+  for (const port of failures.keys()) {
+    if (!locks.some(l => l.port === port)) failures.delete(port)
+  }
   for (const lock of locks) {
     const conn = conns.get(lock.port)
     if (conn?.key === `${lock.port}:${lock.authToken}`) continue
@@ -335,11 +392,13 @@ const scan = () => {
   for (const [port, conn] of conns) {
     if (!locks.some(l => l.port === port)) conn.ws.socket?.destroy()
   }
+  report()
 }
 
 // The window shown is the IDE's front one: the plugin sends nothing when the
-// person switches windows. macOS only, and it needs Accessibility access for
-// the app that runs us; without it the latest event from any window shows.
+// person switches windows. macOS only, and it needs Automation (System Events)
+// and Accessibility access for the app that runs us; without them the latest
+// event from any window shows.
 // Detached: its own session, off the terminal, so a terminal that titles its
 // window after the foreground process (Terminal.app) doesn't flash osascript
 // every poll. spawn, since execFile drops the detached option.
@@ -364,7 +423,45 @@ const run = (cmd, args) =>
 
 const systemEvents = query => run('osascript', ['-e', `tell application "System Events" to get ${query}`])
 
-const isDenied = err => /assistive access|not allowed/i.test(err.message)
+// osascript asks System Events, which needs two grants for the app macOS
+// holds responsible for us: Automation (to send it Apple events; refused with
+// -1743, "Not authorized to send Apple events to System Events") and
+// Accessibility (to read other apps' windows; "not allowed assistive
+// access", -1719 or -25211). -1719 alone is also "Invalid index", a window
+// closing: not a refusal.
+const deniedPane = err =>
+  /not authori[sz]ed|-1743/i.test(err.message)
+    ? 'Automation'
+    : /assistive access|not allowed|-25211/i.test(err.message)
+      ? 'Accessibility'
+      : undefined
+
+// The app macOS asks about: Claude in the desktop app; in the CLI, whatever
+// terminal runs it (a JetBrains IDE for its own terminal).
+const TERMINALS = {
+  Apple_Terminal: 'Terminal',
+  'iTerm.app': 'iTerm',
+  WarpTerminal: 'Warp',
+  ghostty: 'Ghostty',
+  WezTerm: 'WezTerm',
+  Hyper: 'Hyper',
+}
+const responsibleApp = () => {
+  if (HOST === 'desktop') return 'Claude'
+  const { TERM_PROGRAM, TERMINAL_EMULATOR, __CFBundleIdentifier: bundle = '' } = process.env
+  if (TERMINALS[TERM_PROGRAM]) return TERMINALS[TERM_PROGRAM]
+  if (TERMINAL_EMULATOR === 'JetBrains-JediTerm' || bundle.startsWith('com.jetbrains.')) {
+    // Bundle ids name most IDEs as sold (com.jetbrains.WebStorm), some not (com.jetbrains.intellij).
+    const name = bundle.match(/^com\.jetbrains\.([A-Z]\w+)$/)?.[1]
+    return name ?? 'your JetBrains IDE'
+  }
+  return 'your terminal app'
+}
+
+const deniedHint = pane =>
+  pane === 'Automation'
+    ? `window switches not followed: allow ${responsibleApp()} to control System Events in System Settings > Privacy & Security > Automation`
+    : `window switches not followed: allow ${responsibleApp()} in System Settings > Privacy & Security > Accessibility`
 
 // Whether a window title ("<project> – <file>", or "<project> [<path>] – <file>"
 // when two open projects share a name) is this connection's project.
@@ -398,7 +495,7 @@ const pickPid = async pids => {
   return pids.includes(activePid) ? activePid : pids[0]
 }
 
-let isFocusDenied = false
+let deniedIn // the Privacy & Security pane last reported, while denied
 const trackFocus = async () => {
   try {
     const pid = await pickPid([...new Set([...conns.values()].map(c => c.lock.pid))])
@@ -413,17 +510,19 @@ const trackFocus = async () => {
       if (port !== source || (isNewTitle && !latest.has(port))) show(port)
     }
   } catch (err) {
-    if (isDenied(err)) {
-      if (!isFocusDenied) {
-        isFocusDenied = true
-        print({ status: 'window switches not followed: allow Claude in System Settings > Privacy & Security > Accessibility' })
+    const pane = deniedPane(err)
+    if (pane) {
+      // Allowing Automation can bring up the Accessibility refusal next.
+      if (deniedIn !== pane) {
+        deniedIn = pane
+        print({ status: deniedHint(pane) })
       }
       return setTimeout(trackFocus, FOCUS_RETRY_MS)
     }
     // Anything else (no window open, a window closing) clears up by itself.
   }
-  if (isFocusDenied) {
-    isFocusDenied = false
+  if (deniedIn) {
+    deniedIn = undefined
     print({ status: null })
   }
   setTimeout(trackFocus, FOCUS_MS)

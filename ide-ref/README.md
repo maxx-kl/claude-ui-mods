@@ -12,13 +12,14 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 - The project name shows unless the session runs in that project's folder (or one inside it).
 - Follows every project window of every running JetBrains IDE: the band shows the window you used last.
 - `/ide-ref [on|off]` shows or hides the band; no argument toggles. Off also disconnects from the IDE.
+- `/ide-ref status` says why the band isn't showing: whether ide-ref is on here, the Node.js it runs on, and each IDE window it's connected to, or why none is (no JetBrains IDE with the plugin running, only VS Code-based editors, a connection refused).
 - `/ide-ref settings` chooses where ide-ref runs: the desktop app, the CLI, or both (see [Settings](#settings)).
 
 ## Requirements
 
 - macOS (window tracking and the IDE button use macOS; elsewhere the band follows selections only)
 - A JetBrains IDE with the [Claude Code plugin](https://code.claude.com/docs/en/jetbrains) (tested with 0.1.14-beta, WebStorm 2026.2)
-- Node.js 18 or later, found through your login shell
+- Node.js 18 or later. ide-ref looks on the session's `PATH`, then asks your shell (`$SHELL -lc`, then `-ilc` so nvm, fnm or Volta set up in `.zshrc` count), then tries `~/.volta/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, the newest nvm version, fnm's default alias, and asdf and mise shims. It takes the first 18+ it finds (an older one only if that's all there is). Without Node.js the status line says so, and ide-ref looks again every 30 seconds.
 - Claude Code with function hooks (mods); tested with 2.1.286
 
 ## Install
@@ -30,7 +31,19 @@ claude plugin marketplace add maxx-kl/claude-ui-mods
 claude plugin install ide-ref@claude-ui-mods
 ```
 
-On first use macOS asks to let Claude control your computer (Accessibility): that lets the band follow the IDE window you switch to. Without it the band shows the latest selection from any window.
+## Permissions (macOS)
+
+To follow the IDE window you switch to, ide-ref asks System Events for the IDE's front window title. macOS checks two permissions for that, both given to the app that runs Claude Code:
+
+| Where you run Claude Code | The app to allow |
+| --- | --- |
+| Desktop app | Claude |
+| CLI | your terminal app: Terminal, iTerm, Ghostty…, or the JetBrains IDE when you use its own terminal |
+
+- **Automation**: System Settings > Privacy & Security > Automation > *that app* > System Events.
+- **Accessibility**: System Settings > Privacy & Security > Accessibility > *that app*.
+
+macOS asks for each on first use. While one is missing, the status line names the setting and the app (in the CLI, the terminal when it can tell which), and ide-ref checks again every 30 seconds; the hint goes away once it works. Without them the band shows the latest selection from any window.
 
 ## Settings
 
@@ -49,13 +62,16 @@ A change applies to every open session within a few seconds. Where it's off, ide
 
 ## How it works
 
-The IDE plugin runs a local WebSocket server per project window (`~/.claude/ide/<port>.lock`) and pushes `selection_changed` events to connected clients; the CLI's `/ide` uses the same channel. `bin/ide-bridge.mjs` connects to every window, keeps each one's last selection, picks the IDE's front window, and prints one JSON line per change; `hooks/register.tsx` draws the band from those lines.
+The IDE plugin runs a local WebSocket server per project window (`~/.claude/ide/<port>.lock`) and pushes `selection_changed` events to connected clients; the CLI's `/ide` uses the same channel. `bin/ide-bridge.mjs` connects to every window, keeps each one's last selection, picks the IDE's front window, and prints one JSON line per change, plus a line describing its connections whenever they change; `hooks/register.tsx` draws the band from those lines and answers `/ide-ref status` from the last one.
+
+The status line stays quiet when no IDE is running: that's usually just the IDE being closed. It speaks up only when every IDE window found has refused the connection for 10 seconds.
 
 ## Known limitations
 
 - **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. If you use the IDE's Claude terminal, `/ide-ref cli off` keeps those sessions from connecting at all. If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
 - The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i (desktop app) replaces it.
 - VS Code and editors built on it (Cursor, Windsurf, VSCodium) aren't supported, and ide-ref leaves them alone: their Claude Code extension keeps one client per window, so ide-ref would take it from Claude Code running in their terminal.
+- The band above the prompt is one area for all mods. ide-ref draws its row below whatever the mods after it draw there, but a mod before it that draws its own band without including the others' still hides ide-ref's row.
 - The plugin's protocol is undocumented and the mod API is early access; either may change.
 
 ## Development

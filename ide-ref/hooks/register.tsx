@@ -1,12 +1,15 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderNode } from 'claude-code'
 
-import type { IdeRef } from '../types'
+import type { BridgeState, IdeConnections, IdeRef } from '../types'
 
 const current = atom({ plugin: 'ide-ref', key: 'current' } as const, null)
 const isHidden = atom({ plugin: 'ide-ref', key: 'isHidden' } as const, false)
 // The settings file turns this session's host off.
 const isHostOff = atom({ plugin: 'ide-ref', key: 'isHostOff' } as const, false)
+// For /ide-ref status: the bridge's last connections report, and the bridge.
+const connections = atom({ plugin: 'ide-ref', key: 'connections' } as const, null)
+const bridgeState = atom({ plugin: 'ide-ref', key: 'bridge' } as const, { state: 'starting' } as BridgeState)
 
 const COMMAND = 'ide-ref'
 const SETTINGS_PANE = 'ide-ref-settings'
@@ -16,6 +19,16 @@ const HOSTS = [
 ] as const
 type Host = (typeof HOSTS)[number]['field']
 const RESTART_MS = 3000
+const MIN_NODE_MAJOR = 18
+// A Node.js lookup that found nothing is tried again this long after: it may
+// run the person's shell twice.
+const NODE_RETRY_MS = 30000
+const NODE_MISSING = 'Node.js 18+ not found. Install it (e.g. brew install node)'
+// The status line mentions connections only after every one has failed for
+// this long: connecting takes a moment, and an IDE writes its lock file before
+// it listens. No IDE at all, or only VS Code, gets no hint: that is someone who
+// hasn't opened the IDE, and /ide-ref status says it when asked.
+const CONNECT_GRACE_MS = 10000
 // "on" or "off", shared by every session and its bridge, which leaves the IDE
 // on "off". The Claude Code plugin's button and shortcut open a Claude
 // terminal only while no client at all is connected to it; otherwise they try
@@ -34,7 +47,8 @@ const TRIGGER = 'ˆ'
 // trailing space; check the box again this long after.
 const SETTLE_MS = 80
 
-type BridgeLine = Partial<IdeRef> & { file?: string | null; status?: string | null }
+type BridgeLine = Partial<IdeRef> & { file?: string | null; status?: string | null } & Partial<IdeConnections>
+type NodeFound = { path: string; version: string }
 
 const wait = ($: EngineInterface, ms: number) => new Promise<void>(resolve => $.clock.after(ms, resolve))
 
@@ -94,40 +108,161 @@ const setHost = async ($: EngineInterface, host: Host, on: boolean) => {
   return `${labelOf(host)}: ${on ? 'on' : 'off'}.`
 }
 
-// The desktop app's PATH may lack nvm or Homebrew; ask a login shell.
-const findNode = async ($: EngineInterface) => {
+const majorOf = (version: string) => Number(version.split('.')[0])
+
+// Its version, and the executable's own path: a bare `node` resolves to one.
+const probe = async ($: EngineInterface, path: string): Promise<NodeFound | undefined> => {
   try {
-    const { exitCode, stdout } = await $.process.run(['/bin/zsh', '-lc', 'command -v node'])
-    const path = stdout.trim().split('\n').pop()
-    if (exitCode === 0 && path) return path
+    const { exitCode, stdout } = await $.process.run([path, '-p', 'process.versions.node + " " + process.execPath'], {
+      timeoutMs: 5000,
+    })
+    const [, version, execPath] = stdout.trim().match(/^(\d+\.\d+\S*) (.+)$/) ?? []
+    return exitCode === 0 && version && execPath ? { path: execPath, version } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// -lc reads the login files (.zprofile); -ilc the interactive ones too
+// (.zshrc), where nvm, fnm and Volta usually set up. Either may print on its
+// own (a greeting, an instant prompt): the path is what follows our mark.
+const MARK = 'ide-ref-node:'
+const fromShell = async ($: EngineInterface, flags: string) => {
+  const shell = (await $.env.get('SHELL')) || '/bin/zsh'
+  try {
+    const { stdout } = await $.process.run([shell, flags, `echo ${MARK}; command -v node`], { timeoutMs: 10000 })
+    const after = stdout.split(MARK)[1] ?? ''
+    // A lazy-loading nvm makes node a shell function: `command -v` then prints
+    // its name, not a path, and the nvm folder below finds it instead.
+    return after
+      .split('\n')
+      .map(line => line.trim())
+      .find(line => line.startsWith('/'))
+  } catch {
+    return undefined
+  }
+}
+
+const newest = (names: string[]) =>
+  names
+    .filter(name => /^v\d+\.\d+\.\d+$/.test(name))
+    .sort((a, b) => b.slice(1).localeCompare(a.slice(1), 'en', { numeric: true }))[0]
+
+// Where Node.js usually lives, cheapest first: the desktop app's PATH may lack
+// nvm or Homebrew, so after PATH ask the person's shell, then look ourselves.
+// On Windows PATH alone: the rest are Unix shells and folders.
+async function* nodeCandidates($: EngineInterface) {
+  // Bare, for the launcher to find on PATH (node.exe on Windows).
+  yield 'node'
+  if ((await $.env.get('OS')) === 'Windows_NT') return
+  const home = (await $.env.get('HOME')) ?? ''
+  yield await fromShell($, '-lc')
+  yield await fromShell($, '-ilc')
+  yield `${home}/.volta/bin/node`
+  yield '/opt/homebrew/bin/node'
+  yield '/usr/local/bin/node'
+  const nvm = (await $.env.get('NVM_DIR')) || `${home}/.nvm`
+  try {
+    const version = newest((await $.fs.list(`${nvm}/versions/node`)).map(entry => entry.name))
+    if (version) yield `${nvm}/versions/node/${version}/bin/node`
   } catch {}
-  return 'node'
+  for (const fnm of [await $.env.get('FNM_DIR'), `${home}/.local/share/fnm`, `${home}/Library/Application Support/fnm`, `${home}/.fnm`]) {
+    if (fnm) yield `${fnm}/aliases/default/bin/node`
+  }
+  yield `${home}/.asdf/shims/node`
+  yield `${home}/.local/share/mise/shims/node`
+}
+
+// The first Node.js 18+, else the first older one (the bridge may still run).
+const findNode = async ($: EngineInterface) => {
+  const tried = new Set<string>()
+  const resolved = new Set<string>()
+  let older: NodeFound | undefined
+  for await (const path of nodeCandidates($)) {
+    if (!path || tried.has(path)) continue
+    tried.add(path)
+    if (path.includes('/') && !(await $.fs.exists(path).catch(() => false))) continue
+    const found = await probe($, path)
+    // Several candidates can be one executable (bare node and its PATH entry).
+    if (!found || resolved.has(found.path)) continue
+    resolved.add(found.path)
+    if (majorOf(found.version) >= MIN_NODE_MAJOR) return found
+    older ??= found
+  }
+  return older
+}
+
+// A status-line hint when every IDE window found refuses us.
+const connectHint = (report: IdeConnections | null) => {
+  const all = report?.connections ?? []
+  const [first] = all
+  if (!first || all.some(c => c.state !== 'failed')) return undefined
+  return `couldn't connect to ${first.ide ?? 'the IDE'} (${first.error ?? 'no answer'}); /ide-ref status`
 }
 
 // Runs bin/ide-bridge.mjs while ide-ref is on and its host is, restarting it
 // when it ends; a change from another session is picked up within RESTART_MS.
 const runBridge = async ($: EngineInterface) => {
-  const node = await findNode($)
   const bridge = `${$.plugin.root}/bin/ide-bridge.mjs`
-  const argv = [node, bridge, await stateFile($), await settingsFile($), await hostOf($)]
-  let isError = false
-  const fail = (message: string) => {
-    isError = true
-    $.ui.status(`ide-ref: ${message.slice(0, 80)}`)
+  const args = [bridge, await stateFile($), await settingsFile($), await hostOf($)]
+  // A mod has one status line: an error wins over a failing connection, which
+  // wins over the bridge's own hint (a macOS permission).
+  const slots: { error?: string; connect?: string; hint?: string } = {}
+  const setStatus = (slot: keyof typeof slots, text: string | undefined) => {
+    if (slots[slot] === text) return
+    slots[slot] = text
+    const shown = slots.error ?? slots.connect ?? slots.hint
+    $.ui.status(shown ? `ide-ref: ${shown}` : undefined)
   }
+  const setBridge = (patch: Partial<BridgeState>) => update($, bridgeState, state => ({ ...state, ...patch }))
+  const fail = async (message: string) => {
+    setStatus('error', message.slice(0, 80))
+    await setBridge({ state: 'failed', error: message })
+  }
+  // Found once and kept: the shells may take a second. Looked up again when
+  // starting it fails.
+  let node: NodeFound | undefined
+  let isNodeSuspect = false
 
   for (;;) {
     // Both run each time: the band follows either file.
     const [isOffHere, isOffEverywhere] = [await syncHostOff($), await syncHidden($)]
     if (isOffHere || isOffEverywhere) {
+      setStatus('error', undefined)
+      await setBridge({ state: 'off', error: undefined })
       await wait($, RESTART_MS)
       continue
     }
+    node ??= await findNode($)
+    if (!node) {
+      await fail(NODE_MISSING)
+      await setBridge({ node: undefined, nodeVersion: undefined })
+      await wait($, NODE_RETRY_MS)
+      continue
+    }
+    await setBridge({ state: 'running', node: node.path, nodeVersion: node.version, error: undefined })
     let buffer = ''
+    let isStarted = false
+    // Runs while every window found is failing; cancelled once one isn't.
+    let failing: { cancel: () => void } | undefined
+    let report: IdeConnections | null = null
+    const watchFailures = () => {
+      if (!connectHint(report)) {
+        failing?.cancel()
+        failing = undefined
+        setStatus('connect', undefined)
+      } else if (!failing) {
+        failing = $.clock.after(CONNECT_GRACE_MS, () => setStatus('connect', connectHint(report)))
+      } else if (slots.connect) {
+        setStatus('connect', connectHint(report))
+      }
+    }
     try {
-      for await (const { stream, text } of $.process.spawn({ argv })) {
+      for await (const { stream, text } of $.process.spawn({ argv: [node.path, ...args] })) {
+        isStarted = true
+        isNodeSuspect = false
         if (stream === 'stderr') {
-          fail(text.trim().split('\n').pop() ?? '')
+          await fail(text.trim().split('\n').pop() ?? '')
           continue
         }
         buffer += text
@@ -140,22 +275,46 @@ const runBridge = async ($: EngineInterface) => {
           } catch {
             continue
           }
-          if ('status' in msg) {
-            isError = false
-            $.ui.status(msg.status ? `ide-ref: ${msg.status}` : undefined)
+          // Printing again after a line on stderr: it carried on.
+          if (slots.error) {
+            setStatus('error', undefined)
+            await setBridge({ state: 'running', error: undefined })
+          }
+          if (msg.connections) {
+            const { connections: found, locks = 0, skipped = { vscode: 0, dead: 0, invalid: 0 } } = msg
+            report = { connections: found, locks, skipped }
+            await update($, connections, () => report)
+            watchFailures()
             continue
           }
-          if (isError) {
-            isError = false
-            $.ui.status(undefined)
+          if ('status' in msg) {
+            setStatus('hint', msg.status ?? undefined)
+            await setBridge({ hint: msg.status ?? undefined })
+            continue
           }
           const { ide, app, project, file, start, end } = msg
           await update($, current, () => (file ? { ide, app, project, file, start, end } : null))
         }
       }
     } catch (err) {
-      fail(String(err))
+      const message = String(err)
+      // It never started: the Node.js we found is gone (uninstalled, an nvm
+      // version removed). Look again, and only every NODE_RETRY_MS if that one
+      // fails too.
+      if (!isStarted && /ENOENT|EACCES|not found/i.test(message)) {
+        await fail(`couldn't start Node.js at ${node.path}; looking for another`)
+        node = undefined
+        if (isNodeSuspect) await wait($, NODE_RETRY_MS - RESTART_MS)
+        isNodeSuspect = true
+      } else {
+        await fail(message)
+      }
     }
+    failing?.cancel()
+    setStatus('connect', undefined)
+    setStatus('hint', undefined)
+    await setBridge({ hint: undefined })
+    await update($, connections, () => null)
     await update($, current, () => null)
     await wait($, RESTART_MS)
   }
@@ -205,6 +364,68 @@ const activate = async ($: EngineInterface, sel: IdeRef) => {
   }
 }
 
+const tilde = (path: string, home?: string) => (home && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path)
+
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
+
+// What the bridge found, or why nothing is connected.
+const connectionLines = async ($: EngineInterface, report: IdeConnections | null) => {
+  if (!report) return ['IDE: no report from the bridge yet.']
+  const home = await $.env.get('HOME')
+  const windowOf = (c: IdeConnections['connections'][number]) =>
+    `${c.ide ?? 'IDE'}${c.project ? `, ${tilde(c.project, home)}` : ''}`
+  const lines = report.connections.map(c =>
+    c.state === 'connected'
+      ? `Connected: ${windowOf(c)}`
+      : c.state === 'failed'
+        ? `Couldn't connect to ${windowOf(c)} on port ${c.port}: ${c.error ?? 'no answer'}`
+        : `Connecting: ${windowOf(c)} on port ${c.port}`,
+  )
+  const { vscode, dead } = report.skipped
+  if (!report.connections.length) {
+    lines.push(
+      vscode
+        ? 'Found only VS Code-based editors, which ide-ref leaves alone.'
+        : 'No JetBrains IDE with the Claude Code plugin is running.',
+    )
+    if (dead) lines.push(`(${plural(dead, 'lock file')} in ~/.claude/ide from IDEs that have quit.)`)
+  } else if (report.connections.some(c => c.state === 'connected') && (await read($, current)) === null) {
+    lines.push('Nothing to show yet: click into a file in the IDE.')
+  }
+  return lines
+}
+
+const statusReport = async ($: EngineInterface) => {
+  const here = labelOf(await hostOf($))
+  const isOffHere = await syncHostOff($)
+  const isOffEverywhere = await syncHidden($)
+  const bridge = await read($, bridgeState)
+  const nodeOld = bridge.nodeVersion && majorOf(bridge.nodeVersion) < MIN_NODE_MAJOR ? `, older than ${MIN_NODE_MAJOR}` : ''
+  const lines = [
+    `${here}: ${isOffHere ? 'off' : 'on'}. Band: ${isOffEverywhere ? 'off' : 'on'}.`,
+    `Node.js: ${bridge.node ? `${bridge.node} (v${bridge.nodeVersion}${nodeOld})` : bridge.state === 'starting' ? 'looking for it…' : bridge.state === 'off' ? 'not looked up (ide-ref is off)' : 'not found'}`,
+    `Bridge: ${
+      bridge.state === 'running'
+        ? 'running'
+        : bridge.state === 'failed'
+          ? `failed: ${bridge.error ?? 'unknown error'}`
+          : bridge.state === 'off'
+            ? 'not running (ide-ref is off)'
+            : 'starting'
+    }`,
+  ]
+  if (bridge.hint) lines.push(`macOS: ${bridge.hint}`)
+  if (bridge.state === 'running') lines.push(...(await connectionLines($, await read($, connections))))
+  return lines.join('\n')
+}
+
+// What next(e) holds when no other mod draws a band: an empty Box.
+const isBlank = (node: RenderNode | null | undefined): boolean =>
+  node == null ||
+  (typeof node === 'string'
+    ? node.trim() === ''
+    : (node.type === 'Box' || node.type === 'Text') && (node.children ?? []).every(isBlank))
+
 export const register: Register = on => {
   // A host turned off in the settings file gets no band, shortcut or IDE
   // connection; /ide-ref stays, so its settings can turn it back on.
@@ -216,8 +437,8 @@ export const register: Register = on => {
     // works in the desktop app only, so the tip is shown there alone.
     await $.command.register({
       name: COMMAND,
-      description: `Show or hide the JetBrains IDE file reference band (on | off; no argument toggles), or choose where it runs (settings)${host === 'desktop' ? '. Tip: ⌥i, Space inserts ref (US/ABC layout)' : ''}`,
-      argumentHint: '[on|off|settings]',
+      description: `Show or hide the JetBrains IDE file reference band (on | off; no argument toggles), check its IDE connection (status), or choose where it runs (settings)${host === 'desktop' ? '. Tip: ⌥i, Space inserts ref (US/ABC layout)' : ''}`,
+      argumentHint: '[on|off|status|settings]',
       immediate: true,
     })
     void runBridge($)
@@ -232,6 +453,8 @@ export const register: Register = on => {
       await $.ui.open({ id: SETTINGS_PANE, title: 'ide-ref settings' })
       return {}
     }
+    // Before the host check: it says why ide-ref is off, too.
+    if (arg === 'status') return { text: await statusReport($) }
     const [field, value] = arg.split(/\s+/)
     if ((field === 'desktop' || field === 'cli') && (value === 'on' || value === 'off')) {
       return { text: await setHost($, field, value === 'on') }
@@ -240,7 +463,7 @@ export const register: Register = on => {
       return { text: `Off in the ${labelOf(await hostOf($))}. /ide-ref settings to turn it on.` }
     }
     if (!['', 'on', 'off', 'show', 'hide'].includes(arg)) {
-      return { text: 'Usage: /ide-ref [on|off|settings], /ide-ref desktop|cli on|off' }
+      return { text: 'Usage: /ide-ref [on|off|status|settings], /ide-ref desktop|cli on|off' }
     }
     const hide = arg === 'off' || arg === 'hide' || (arg === '' && !(await isOff($)))
     await setHidden($, hide)
@@ -266,9 +489,12 @@ export const register: Register = on => {
     return { text: before + piece + after, cursor: before.length + piece.length }
   })
 
+  // The band is one instance for every mod: ours is a row under whatever the
+  // hooks after us draw, so neither hides the other.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const sel = await read($, current)
     if (e.props.hasSurvey || sel === null || (await read($, isHidden)) || (await read($, isHostOff))) return next(e)
+    const rest = await next(e)
 
     const lines = lineRange(sel)
     // The project shows unless the session works inside it: a session in a
@@ -281,7 +507,7 @@ export const register: Register = on => {
     const gap = '  '
     const { Box, Button, Text } = $.ui.resolve(e)
 
-    return (
+    const row = (
       <Box flexDirection="row" width="100%">
         <Box flexShrink={0}>
           <Button key="ide" label={sel.ide ?? 'IDE'} onPress={() => void activate($, sel)} />
@@ -304,6 +530,14 @@ export const register: Register = on => {
         <Box flexShrink={0}>
           <Button key="insert" label="Insert ref" onPress={() => void insert($, sel)} />
         </Box>
+      </Box>
+    )
+    if (isBlank(rest)) return row
+
+    return (
+      <Box flexDirection="column" width="100%">
+        {rest}
+        {row}
       </Box>
     )
   })
