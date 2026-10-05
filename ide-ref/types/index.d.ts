@@ -38,8 +38,11 @@ export type IdeConnections = {
 
 /** How the mod's bridge process is doing, for /ide-ref status. */
 export type BridgeState = {
-  /** off: ide-ref is off here or everywhere; failed: `error` says why (it is retried). */
-  state: 'starting' | 'running' | 'failed' | 'off'
+  /**
+   * off: ide-ref is off here or everywhere; headless: nothing shows the
+   * session (a -p run, an agent); failed: `error` says why (it is retried).
+   */
+  state: 'starting' | 'running' | 'failed' | 'off' | 'headless'
   /** The Node.js the bridge runs on, and its version. */
   node?: string
   nodeVersion?: string

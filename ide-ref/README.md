@@ -13,7 +13,7 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 - Follows every project window of every running JetBrains IDE: the band shows the window you used last.
 - `/ide-ref [on|off]` shows or hides the band; no argument toggles. Off also disconnects from the IDE.
 - `/ide-ref status` says why the band isn't showing: whether ide-ref is on here, the Node.js it runs on, and each IDE window it's connected to, or why none is (no JetBrains IDE with the plugin running, only VS Code-based editors, a connection refused).
-- `/ide-ref settings` chooses where ide-ref runs: the desktop app, the CLI, or both (see [Settings](#settings)).
+- `/ide-ref settings` chooses where ide-ref runs: the desktop app, the CLI, IDE terminals (see [Settings](#settings)).
 
 ## Requirements
 
@@ -38,7 +38,7 @@ To follow the IDE window you switch to, ide-ref asks System Events for the IDE's
 | Where you run Claude Code | The app to allow |
 | --- | --- |
 | Desktop app | Claude |
-| CLI | your terminal app: Terminal, iTerm, Ghostty…, or the JetBrains IDE when you use its own terminal |
+| CLI | your terminal app: Terminal, iTerm, Ghostty…, or the JetBrains IDE when you turn ide-ref on in its own terminal |
 
 - **Automation**: System Settings > Privacy & Security > Automation > *that app* > System Events.
 - **Accessibility**: System Settings > Privacy & Security > Accessibility > *that app*.
@@ -47,18 +47,23 @@ macOS asks for each on first use. While one is missing, the status line names th
 
 ## Settings
 
-ide-ref runs in both the desktop app and the CLI. To turn it off in one of them:
+ide-ref runs in the desktop app and the CLI, and not in IDE terminals: Claude Code there is already connected to its IDE, and ide-ref would only add a second client (see [Known limitations](#known-limitations)). To change where it runs:
 
 - `/ide-ref settings` opens a pane with a checkbox per host.
-- `/ide-ref desktop on|off` and `/ide-ref cli on|off` change one directly.
+- `/ide-ref desktop on|off`, `/ide-ref cli on|off` and `/ide-ref ide on|off` change one directly.
 
-Both write `~/.claude/ide-ref.json`, which you can also edit yourself; a missing file or host counts as on:
+Each writes `~/.claude/ide-ref.json`, which you can also edit yourself; a missing file or host takes its default (`desktop` and `cli` on, `ideTerminal` off):
 
 ```json
-{ "desktop": true, "cli": false }
+{ "desktop": true, "cli": false, "ideTerminal": false }
 ```
 
-A change applies to every open session within a few seconds. Where it's off, ide-ref shows no band, handles no shortcut and doesn't connect to the IDE; `/ide-ref settings` is still there to turn it back on. The CLI setting also covers other non-desktop hosts, such as IDE extensions.
+A change applies to every open session within a few seconds. Where it's off, ide-ref shows no band, handles no shortcut and doesn't connect to the IDE; `/ide-ref settings` is still there to turn it back on.
+
+- **IDE terminal** is a session in a JetBrains IDE's terminal (`TERMINAL_EMULATOR=JetBrains-JediTerm`), one the JetBrains plugin's button opened (`CLAUDE_CODE_SSE_PORT`), one in a VS Code-based editor's terminal (`TERM_PROGRAM=vscode`), or the VS Code extension. A desktop app session always counts as the desktop app.
+- **CLI** is any other session that isn't the desktop app.
+
+Whatever the settings, ide-ref doesn't connect where nothing shows the session: `claude -p` runs and Agent SDK hosts (agents). A desktop session connects once a window shows it, so sessions left in the background don't hold a connection.
 
 ## How it works
 
@@ -68,7 +73,7 @@ The status line stays quiet when no IDE is running: that's usually just the IDE 
 
 ## Known limitations
 
-- **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. If you use the IDE's Claude terminal, `/ide-ref cli off` keeps those sessions from connecting at all. If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
+- **The IDE plugin's Claude Code button and shortcut do nothing while any client is connected to it**, ide-ref included: they then only try to focus an existing Claude terminal. Run `/ide-ref off` first, or open the Claude terminal before turning ide-ref on. IDE terminal sessions don't connect unless you turn them on in [Settings](#settings). If the button stays inert with nothing connected, restart the IDE: an Air session killed without closing its connection can leave the plugin counting it.
 - The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i (desktop app) replaces it.
 - VS Code and editors built on it (Cursor, Windsurf, VSCodium) aren't supported, and ide-ref leaves them alone: their Claude Code extension keeps one client per window, so ide-ref would take it from Claude Code running in their terminal.
 - The band above the prompt is one area for all mods. ide-ref draws its row below whatever the mods after it draw there, but a mod before it that draws its own band without including the others' still hides ide-ref's row.

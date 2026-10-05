@@ -14,8 +14,9 @@
 //       out (VS Code-based editors, IDEs that have quit, unreadable or not ws)
 //
 // Usage: node ide-bridge.mjs [state file] [settings file] [host]
-//   "off" in the state file ends us, as does false for our host ("desktop" or
-//   "cli") in the settings file's JSON.
+//   "off" in the state file ends us, as does false for our host ("desktop",
+//   "cli" or "ideTerminal") in the settings file's JSON; ideTerminal unset
+//   counts as false, as the mod reads it.
 // No dependencies, and no global WebSocket (Node < 22 lacks one).
 import { execFileSync, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
@@ -544,14 +545,16 @@ const leave = () => {
 process.on('SIGTERM', leave)
 process.on('SIGINT', leave)
 
-// A settings file being written, or written by hand with a typo, keeps us on:
-// the mod reads it the same way, so it would only start us again.
+// A settings file being written, or written by hand with a typo, gives our
+// host its default, as the mod reads it: on, else it would only start us
+// again, except ideTerminal, which the mod then leaves off.
 const isHostOff = () => {
-  if (!SETTINGS || !HOST || !fs.existsSync(SETTINGS)) return false
+  if (!SETTINGS || !HOST || !fs.existsSync(SETTINGS)) return HOST === 'ideTerminal'
   try {
-    return JSON.parse(fs.readFileSync(SETTINGS, 'utf8'))?.[HOST] === false
+    const value = JSON.parse(fs.readFileSync(SETTINGS, 'utf8'))?.[HOST]
+    return typeof value === 'boolean' ? !value : HOST === 'ideTerminal'
   } catch {
-    return false
+    return HOST === 'ideTerminal'
   }
 }
 

@@ -13,9 +13,13 @@ const bridgeState = atom({ plugin: 'ide-ref', key: 'bridge' } as const, { state:
 
 const COMMAND = 'ide-ref'
 const SETTINGS_PANE = 'ide-ref-settings'
+// ideTerminal is off unless turned on: such a session is already connected to
+// its IDE, which then has a second client (see STATE_FILE), and the IDE shows
+// its own selection to it.
 const HOSTS = [
-  { field: 'desktop', label: 'Desktop app' },
-  { field: 'cli', label: 'CLI' },
+  { field: 'desktop', label: 'Desktop app', arg: 'desktop', isOnByDefault: true },
+  { field: 'cli', label: 'CLI', arg: 'cli', isOnByDefault: true },
+  { field: 'ideTerminal', label: 'IDE terminal', arg: 'ide', isOnByDefault: false },
 ] as const
 type Host = (typeof HOSTS)[number]['field']
 const RESTART_MS = 3000
@@ -74,23 +78,44 @@ const setHidden = async ($: EngineInterface, hide: boolean) => {
   await update($, isHidden, () => hide)
 }
 
-// The desktop app starts its sessions with this entrypoint; the CLI, IDE
-// extensions and SDK hosts use others, and count as the CLI.
-const hostOf = async ($: EngineInterface): Promise<Host> =>
-  (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) === 'claude-desktop' ? 'desktop' : 'cli'
+// The desktop app starts its sessions with this entrypoint. Otherwise a
+// JetBrains terminal sets TERMINAL_EMULATOR, the JetBrains plugin's button
+// sets CLAUDE_CODE_SSE_PORT, and VS Code-based terminals TERM_PROGRAM; the VS
+// Code extension has its own entrypoint. Anything else counts as the CLI.
+// Desktop is checked first: the app may have been started from such a terminal.
+const hostOf = async ($: EngineInterface): Promise<Host> => {
+  const entrypoint = await $.env.get('CLAUDE_CODE_ENTRYPOINT')
+  if (entrypoint === 'claude-desktop') return 'desktop'
+  const isIdeTerminal =
+    entrypoint === 'claude-vscode' ||
+    (await $.env.get('TERMINAL_EMULATOR')) === 'JetBrains-JediTerm' ||
+    !!(await $.env.get('CLAUDE_CODE_SSE_PORT')) ||
+    (await $.env.get('TERM_PROGRAM')) === 'vscode'
+  return isIdeTerminal ? 'ideTerminal' : 'cli'
+}
+
+// Nobody to show the band to: a -p run or an SDK host (an agent) draws
+// nowhere. A -p started from a desktop session inherits its entrypoint, so the
+// host alone can't tell. The REPL always draws on `terminal`; the desktop app,
+// an SDK host too, draws once a window shows the session, so one in the
+// background waits for that. Not session.start's isInteractive: a hot reload
+// would lose it.
+const isHeadless = async ($: EngineInterface) => (await $.session.surfaces()).length === 0
 
 const labelOf = (host: Host) => HOSTS.find(one => one.field === host)?.label ?? host
 
 const settingsFile = async ($: EngineInterface) => `${await $.env.get('HOME')}/${SETTINGS_FILE}`
 
-// A host that is unset, or a file that is missing or unreadable, counts as on.
+// A host that is unset, or a file that is missing or unreadable, gets its
+// default.
 const readSettings = async ($: EngineInterface): Promise<Record<Host, boolean>> => {
+  let saved: Partial<Record<Host, unknown>> | undefined
   try {
-    const saved = JSON.parse(await $.fs.read(await settingsFile($)))
-    return { desktop: saved?.desktop !== false, cli: saved?.cli !== false }
-  } catch {
-    return { desktop: true, cli: true }
-  }
+    saved = JSON.parse(await $.fs.read(await settingsFile($)))
+  } catch {}
+  const valueOf = ({ field, isOnByDefault }: (typeof HOSTS)[number]) =>
+    typeof saved?.[field] === 'boolean' ? (saved[field] as boolean) : isOnByDefault
+  return Object.fromEntries(HOSTS.map(host => [host.field, valueOf(host)])) as Record<Host, boolean>
 }
 
 // Brings this session in line with the settings file.
@@ -227,9 +252,10 @@ const runBridge = async ($: EngineInterface) => {
   for (;;) {
     // Both run each time: the band follows either file.
     const [isOffHere, isOffEverywhere] = [await syncHostOff($), await syncHidden($)]
-    if (isOffHere || isOffEverywhere) {
+    const isAway = await isHeadless($)
+    if (isOffHere || isOffEverywhere || isAway) {
       setStatus('error', undefined)
-      await setBridge({ state: 'off', error: undefined })
+      await setBridge({ state: isAway ? 'headless' : 'off', error: undefined })
       await wait($, RESTART_MS)
       continue
     }
@@ -257,8 +283,17 @@ const runBridge = async ($: EngineInterface) => {
         setStatus('connect', connectHint(report))
       }
     }
+    const child = $.process.spawn({ argv: [node.path, ...args] })
+    // The bridge can't see the session's surfaces: when the last one detaches
+    // (a desktop window closed on it), ending the stream kills the bridge, and
+    // the loop then waits for one to attach again.
+    const away = $.clock.every(RESTART_MS, () => {
+      void isHeadless($).then(isAway => {
+        if (isAway) void child.return({ code: null, signal: null }).catch(() => {})
+      })
+    })
     try {
-      for await (const { stream, text } of $.process.spawn({ argv: [node.path, ...args] })) {
+      for await (const { stream, text } of child) {
         isStarted = true
         isNodeSuspect = false
         if (stream === 'stderr') {
@@ -310,6 +345,7 @@ const runBridge = async ($: EngineInterface) => {
         await fail(message)
       }
     }
+    away.cancel()
     failing?.cancel()
     setStatus('connect', undefined)
     setStatus('hint', undefined)
@@ -411,7 +447,9 @@ const statusReport = async ($: EngineInterface) => {
           ? `failed: ${bridge.error ?? 'unknown error'}`
           : bridge.state === 'off'
             ? 'not running (ide-ref is off)'
-            : 'starting'
+            : bridge.state === 'headless'
+              ? 'not running (nothing shows this session: a -p run, an agent, or a desktop session not open in a window)'
+              : 'starting'
     }`,
   ]
   if (bridge.hint) lines.push(`macOS: ${bridge.hint}`)
@@ -437,7 +475,7 @@ export const register: Register = on => {
     // works in the desktop app only, so the tip is shown there alone.
     await $.command.register({
       name: COMMAND,
-      description: `Show or hide the JetBrains IDE file reference band (on | off; no argument toggles), check its IDE connection (status), or choose where it runs (settings)${host === 'desktop' ? '. Tip: ⌥i, Space inserts ref (US/ABC layout)' : ''}`,
+      description: `Show or hide the JetBrains IDE file reference band (on | off; no argument toggles), check its IDE connection (status), or choose where it runs: desktop app, CLI, IDE terminal (settings)${host === 'desktop' ? '. Tip: ⌥i, Space inserts ref (US/ABC layout)' : ''}`,
       argumentHint: '[on|off|status|settings]',
       immediate: true,
     })
@@ -455,15 +493,16 @@ export const register: Register = on => {
     }
     // Before the host check: it says why ide-ref is off, too.
     if (arg === 'status') return { text: await statusReport($) }
-    const [field, value] = arg.split(/\s+/)
-    if ((field === 'desktop' || field === 'cli') && (value === 'on' || value === 'off')) {
-      return { text: await setHost($, field, value === 'on') }
+    const [word, value] = arg.split(/\s+/)
+    const host = HOSTS.find(one => one.arg === word)
+    if (host && (value === 'on' || value === 'off')) {
+      return { text: await setHost($, host.field, value === 'on') }
     }
     if (await syncHostOff($)) {
       return { text: `Off in the ${labelOf(await hostOf($))}. /ide-ref settings to turn it on.` }
     }
     if (!['', 'on', 'off', 'show', 'hide'].includes(arg)) {
-      return { text: 'Usage: /ide-ref [on|off|status|settings], /ide-ref desktop|cli on|off' }
+      return { text: 'Usage: /ide-ref [on|off|status|settings], /ide-ref desktop|cli|ide on|off' }
     }
     const hide = arg === 'off' || arg === 'hide' || (arg === '' && !(await isOff($)))
     await setHidden($, hide)
