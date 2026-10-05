@@ -57,8 +57,12 @@ type BridgeLine = Omit<Partial<IdeRef>, 'file'> & {
   file?: string | null
   fromTitle?: boolean
   status?: string | null
+  control?: string
 } & Partial<IdeConnections>
 type NodeFound = { path: string; version: string }
+
+// The running bridge's control socket (see bin/ide-bridge.mjs), for the tab menu.
+let control: string | undefined
 
 const wait = ($: EngineInterface, ms: number) => new Promise<void>(resolve => $.clock.after(ms, resolve))
 
@@ -351,6 +355,13 @@ const runBridge = async ($: EngineInterface) => {
             watchFailures()
             continue
           }
+          if (msg.control) {
+            // Not an atom: a new bridge's socket is no state to keep. The menu
+            // draws once it's known.
+            control = msg.control
+            $.ui.invalidate('ui.render')
+            continue
+          }
           if ('status' in msg) {
             setStatus('hint', msg.status ?? undefined)
             await setBridge({ hint: msg.status ?? undefined })
@@ -382,6 +393,8 @@ const runBridge = async ($: EngineInterface) => {
         await fail(message)
       }
     }
+    control = undefined
+    $.ui.invalidate('ui.render')
     away.cancel()
     failing?.cancel()
     setStatus('connect', undefined)
@@ -532,6 +545,113 @@ const isBlank = (node: RenderNode | null | undefined): boolean =>
 // Non-breaking: the desktop collapses ordinary runs of spaces.
 const GAP = '\u00a0\u00a0'
 
+// The tab menu: every connected window's open files; a pick opens that tab
+// and brings its window forward. A Select has no placeholder: it always shows
+// its value's label, so an empty option, last in the list, stands in for
+// "nothing picked" and is always drawn as the value, leaving the desktop's
+// own chevron. Empty value too: a label left empty may fall back to it.
+const MENU = ''
+// A pick sticks until the hook draws another element: a new key is a new
+// element, so bumping it after each pick puts the menu back on the empty one.
+let menuGeneration = 0
+// The desktop writes a pick's label into the closed menu itself, before our
+// redraw empties it again: a box this wide (in ch), clipping it, keeps the
+// menu from stretching for that moment. An empty one is about 4ch.
+const MENU_WIDTH = 5
+
+// The desktop caps the open list at 320px and cuts longer entries short:
+// short names leave the file its room. Matched as a prefix ("IntelliJ IDEA
+// Ultimate"); an IDE not listed keeps its name.
+const IDE_ABBREVIATIONS: [string, string][] = [
+  ['Android Studio', 'AS'],
+  ['IntelliJ IDEA', 'IJ'],
+  ['WebStorm', 'WS'],
+  ['PyCharm', 'PC'],
+  ['PhpStorm', 'PS'],
+  ['GoLand', 'GL'],
+  ['RubyMine', 'RM'],
+  ['RustRover', 'RR'],
+  ['CLion', 'CL'],
+  ['Rider', 'RD'],
+  ['DataGrip', 'DG'],
+  ['DataSpell', 'DS'],
+  ['Aqua', 'AQ'],
+]
+const shortIde = (ide = 'IDE') => IDE_ABBREVIATIONS.find(([name]) => ide.startsWith(name))?.[1] ?? ide
+
+const byText = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })
+
+// "WS | claude-mods | ide-bridge.mjs", sorted by IDE, project, then file; the
+// file the band shows marked ✓. A name two tabs share gets its path in the
+// project; a window without tabs, one entry that only brings it forward.
+// Values are "<port>:<file>".
+const menuOptions = (report: IdeConnections | null, active?: { port?: string; file?: string }) =>
+  (report?.connections ?? [])
+    .filter(c => c.state === 'connected')
+    .flatMap(w => {
+      const ide = shortIde(w.ide)
+      const project = w.project?.split('/').pop() ?? `port ${w.port}`
+      const tabs = w.tabs ?? []
+      if (!tabs.length) return [{ ide, project, name: '', value: `${w.port}:`, isActive: false }]
+      const names = tabs.map(file => file.split('/').pop() ?? file)
+      return tabs.map((file, i) => ({
+        ide,
+        project,
+        name: names.filter(name => name === names[i]).length > 1 ? (under(file, w.project) ?? file) : (names[i] ?? file),
+        value: `${w.port}:${file}`,
+        isActive: active?.port === w.port && active.file === file,
+      }))
+    })
+    .sort((a, b) => byText(a.ide, b.ide) || byText(a.project, b.project) || byText(a.name, b.name))
+    .map(({ ide, project, name, value, isActive }) => ({
+      value,
+      label: `${isActive ? '✓ ' : ''}${[ide, project, name].filter(Boolean).join(' | ')}`,
+    }))
+
+const openTab = async ($: EngineInterface, value: string) => {
+  const at = value.indexOf(':')
+  const [port, file] = [value.slice(0, at), value.slice(at + 1)]
+  const what = file.split('/').pop() || 'the IDE window'
+  if (!control) return $.ui.toast(`Could not open ${what}: ide-ref isn't connected to the IDE`)
+  try {
+    const { ok, text } = await $.http.fetch('http://ide-ref/open', {
+      method: 'POST',
+      socketPath: control,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ port, file }),
+    })
+    if (!ok) $.ui.toast(`Could not open ${what}: ${text.trim().slice(0, 80)}`)
+  } catch (err) {
+    $.ui.toast(`Could not open ${what}: ${String(err).slice(0, 80)}`)
+  }
+}
+
+const tabMenu = async ($: EngineInterface, e: RenderInput<'AbovePrompt'>, active?: IdeRef) => {
+  // Desktop only: the terminal draws the open list inline in the band, a few
+  // rows at a time, which is poor for a long menu.
+  if (e.surface !== 'desktop' || !control) return null
+  const options = menuOptions(await read($, connections), active)
+  if (!options.length) return null
+  const { Box, Select } = $.ui.resolve(e)
+  const onSelect = (value: string) => {
+    if (value === MENU) return
+    void openTab($, value)
+    menuGeneration += 1
+    $.ui.invalidate('ui.render')
+  }
+
+  return (
+    <Box flexShrink={0} width={MENU_WIDTH} overflow="hidden">
+      <Select
+        key={`tabs-${menuGeneration}`}
+        options={[...options, { value: MENU, label: '' }]}
+        value={MENU}
+        onSelect={onSelect}
+      />
+    </Box>
+  )
+}
+
 // The band with a selection: the IDE, [project,] file:lines, Insert ref.
 const selectionRow = async ($: EngineInterface, e: RenderInput<'AbovePrompt'>, sel: IdeRef) => {
   const lines = lineRange(sel)
@@ -548,6 +668,7 @@ const selectionRow = async ($: EngineInterface, e: RenderInput<'AbovePrompt'>, s
       <Box flexShrink={0}>
         <Button key="ide" label={sel.ide ?? 'IDE'} onPress={() => void activate($, sel)} />
       </Box>
+      {await tabMenu($, e, sel)}
       <Box flexDirection="row" flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
         {project ? (
           <Box flexShrink={0}>
@@ -571,7 +692,7 @@ const selectionRow = async ($: EngineInterface, e: RenderInput<'AbovePrompt'>, s
 }
 
 // The band before a selection: the IDE used last, and what we wait for.
-const waitingRow = ($: EngineInterface, e: RenderInput<'AbovePrompt'>, waiting: Waiting) => {
+const waitingRow = async ($: EngineInterface, e: RenderInput<'AbovePrompt'>, waiting: Waiting) => {
   const { Box, Button, Text } = $.ui.resolve(e)
 
   return (
@@ -579,6 +700,7 @@ const waitingRow = ($: EngineInterface, e: RenderInput<'AbovePrompt'>, waiting: 
       <Box flexShrink={0}>
         <Button key="ide" label={waiting.target.ide ?? 'IDE'} onPress={() => void activate($, waiting.target)} />
       </Box>
+      {await tabMenu($, e)}
       <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
         <Text dimColor wrap="truncate">
           {GAP}
@@ -659,7 +781,7 @@ export const register: Register = on => {
     if (e.props.hasSurvey || (await read($, isHidden)) || (await read($, isHostOff))) return next(e)
     const sel = await read($, current)
     const waiting = sel ? undefined : waitingFor(await read($, connections), await read($, frontWindow))
-    const row = sel ? await selectionRow($, e, sel) : waiting && waitingRow($, e, waiting)
+    const row = sel ? await selectionRow($, e, sel) : waiting && (await waitingRow($, e, waiting))
     if (!row) return next(e)
     const rest = await next(e)
     if (isBlank(rest)) return row

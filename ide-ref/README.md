@@ -9,6 +9,7 @@ A Claude Code mod that shows the file and lines selected in your JetBrains IDE a
 - **Insert ref** inserts `[src/app/x.ts:55-62]` at the cursor: relative to the session's folder when the file is inside it, absolute otherwise. Lines only when something is selected.
 - In the desktop app, **⌥i then Space** in the prompt (US/ABC layout) does the same. The shortcut doesn't work in the CLI; use **Insert ref** there.
 - **WebStorm** (the IDE's name) brings the IDE forward.
+- In the desktop app, the menu (**⌄**) next to it lists the open editor tabs of every connected IDE window, by IDE, project and file: `WS | claude-mods | ide-bridge.mjs`, with ✓ on the file the band shows. IDEs are abbreviated (WS WebStorm, IJ IntelliJ IDEA, PC PyCharm, PS PhpStorm, GL GoLand, RM RubyMine, RR RustRover, CL CLion, RD Rider, DG DataGrip, DS DataSpell, AS Android Studio, AQ Aqua; others by name), and a file name two tabs share shows its path in the project. Picking one switches that window to the tab and brings the window to the front. The list follows tabs you open and close within a few seconds. The CLI doesn't show it: the terminal draws the open list inline, a few rows at a time. Nor does Windows, where the menu has no way to reach ide-ref's bridge.
 - The project name shows unless the session runs in that project's folder (or one inside it).
 - Follows every project window of every running JetBrains IDE: the band shows the window you used last.
 - Before anything is selected, the band says which IDE is connected and waits: `[WebStorm]  2 windows connected · click into an editor to reference it`, or names the window's project when ide-ref knows which one is in front. The plugin sends nothing until the caret moves, so a session that just opened, or an IDE that just started, waits for a click in an editor. With no JetBrains IDE connected there's no band.
@@ -34,7 +35,7 @@ claude plugin install ide-ref@claude-ui-mods
 
 ## Permissions (macOS)
 
-To follow the IDE window you switch to, ide-ref asks System Events for the IDE's front window title. macOS checks two permissions for that, both given to the app that runs Claude Code:
+To follow the IDE window you switch to, ide-ref asks System Events for the IDE's front window title, and to bring a window picked from the tab menu to the front, it asks System Events to raise it. macOS checks two permissions for that, both given to the app that runs Claude Code:
 
 | Where you run Claude Code | The app to allow |
 | --- | --- |
@@ -44,7 +45,7 @@ To follow the IDE window you switch to, ide-ref asks System Events for the IDE's
 - **Automation**: System Settings > Privacy & Security > Automation > *that app* > System Events.
 - **Accessibility**: System Settings > Privacy & Security > Accessibility > *that app*.
 
-macOS asks for each on first use. While one is missing, the status line names the setting and the app (in the CLI, the terminal when it can tell which), and ide-ref checks again every 30 seconds; the hint goes away once it works. Without them the band shows the latest selection from any window.
+macOS asks for each on first use. While one is missing, the status line names the setting and the app (in the CLI, the terminal when it can tell which), and ide-ref checks again every 30 seconds; the hint goes away once it works. Without them the band shows the latest selection from any window, and the tab menu still switches the tab but brings the IDE forward on its last used window instead.
 
 ## Settings
 
@@ -68,7 +69,7 @@ Whatever the settings, ide-ref doesn't connect where nothing shows the session: 
 
 ## How it works
 
-The IDE plugin runs a local WebSocket server per project window (`~/.claude/ide/<port>.lock`) and pushes `selection_changed` events to connected clients; the CLI's `/ide` uses the same channel. `bin/ide-bridge.mjs` connects to every window, keeps each one's last selection, picks the IDE's front window, and prints one JSON line per change, plus a line describing its connections whenever they change; `hooks/register.tsx` draws the band from those lines and answers `/ide-ref status` from the last one.
+The IDE plugin runs a local WebSocket server per project window (`~/.claude/ide/<port>.lock`) and pushes `selection_changed` events to connected clients; the CLI's `/ide` uses the same channel. `bin/ide-bridge.mjs` connects to every window, keeps each one's last selection, picks the IDE's front window, and prints one JSON line per change, plus a line describing its connections whenever they change, each window's open tabs included (the plugin's `get_all_opened_file_paths`, asked every few seconds and after each selection or window title change); `hooks/register.tsx` draws the band from those lines and answers `/ide-ref status` from the last one. A pick from the tab menu goes back to the bridge over a Unix socket in a private temp folder; the bridge asks the window's plugin to open the file (`openFile`) and raises the window.
 
 The status line stays quiet when no IDE is running: that's usually just the IDE being closed. It speaks up only when every IDE window found has refused the connection for 10 seconds.
 
@@ -78,6 +79,7 @@ The status line stays quiet when no IDE is running: that's usually just the IDE 
 - The IDE plugin has no way to ask for the current selection, only events when it changes: a session waits for the next click in an editor (or, on macOS with the permissions above, reads the file from the window title, without lines).
 - The prompt reports no selection to mods, so **Insert ref** inserts before selected prompt text; ⌥i (desktop app) replaces it.
 - VS Code and editors built on it (Cursor, Windsurf, VSCodium) aren't supported, and ide-ref leaves them alone: their Claude Code extension keeps one client per window, so ide-ref would take it from Claude Code running in their terminal.
+- The desktop app draws the tab menu's list at most 320px wide and cuts longer entries short with "…"; mods can't widen it.
 - The band above the prompt is one area for all mods. ide-ref draws its row below whatever the mods after it draw there, but a mod before it that draws its own band without including the others' still hides ide-ref's row.
 - The plugin's protocol is undocumented and the mod API is early access; either may change.
 

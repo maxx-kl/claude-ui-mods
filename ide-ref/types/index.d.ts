@@ -39,6 +39,8 @@ export type IdeConnection = {
   state: 'connecting' | 'connected' | 'failed'
   /** Why the last try failed. */
   error?: string
+  /** A connected window's open files (its editor tabs), absolute, in tab order. */
+  tabs?: string[]
 }
 
 /** The bridge's last `connections` line. */

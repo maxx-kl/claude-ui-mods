@@ -9,11 +9,15 @@
 //   {file: null, ide?, app?, project?, port?}  nothing to show; with the window
 //                                             shown when it has no selection yet
 //   {status: string | null}                   a hint for the status line, or clear it
+//   {control: string}                         our control socket, printed once (not on Windows):
+//                                             POST /open {port, file?} opens the file
+//                                             in that window and brings it forward
 //   {connections, locks, skipped, front?}     what we found and how connecting went,
 //                                             on every change:
-//     connections: [{ide, project, port, state, error?}], one per JetBrains
-//       window; state "connecting" | "connected" | "failed" (error says why;
-//       a failed one is retried and stays "failed" until it connects)
+//     connections: [{ide, project, port, state, error?, tabs?}], one per
+//       JetBrains window; state "connecting" | "connected" | "failed" (error
+//       says why; a failed one is retried and stays "failed" until it
+//       connects); tabs, a connected window's open files
 //     locks: lock files found; skipped: {vscode, dead, invalid}, those left
 //       out (VS Code-based editors, IDEs that have quit, unreadable or not ws)
 //     front: {ide, app}, the IDE used last, of the connected ones
@@ -27,6 +31,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const DIR = `${process.env.HOME}/.claude/ide`
@@ -39,6 +44,10 @@ const CONNECT_TIMEOUT_MS = 5000
 const CALL_TIMEOUT_MS = 3000
 const FOCUS_MS = 1000
 const FOCUS_RETRY_MS = 30000
+// The plugin sends nothing when a tab opens or closes: look again this often,
+// and shortly after each event that hints at one.
+const TABS_MS = 5000
+const TABS_SOON_MS = 300
 const SELF = fileURLToPath(import.meta.url)
 const VERSION = (() => {
   try {
@@ -258,6 +267,9 @@ const toSelection = ({ filePath, selection }, lock) => {
 const conns = new Map()
 const latest = new Map()
 const titles = new Map()
+// By port: the window's open files, and the refresh waiting to run.
+const tabs = new Map()
+const tabsSoon = new Map()
 // By port: why the last try failed ({key, error}), kept across retries until
 // one connects.
 const failures = new Map()
@@ -283,6 +295,7 @@ const report = () => {
       port: lock.port,
       state,
       ...(state === 'failed' ? { error: failure.error } : {}),
+      ...(state === 'connected' && tabs.has(lock.port) ? { tabs: tabs.get(lock.port) } : {}),
     }
   })
   // The process trackFocus put in front, else the one that sent the last
@@ -306,6 +319,41 @@ const show = port => {
   void fromTitle(port)
 }
 
+// The window's open files, in tab order. The list also names tabs that aren't
+// files (a Claude terminal: "4/claude/…"): only absolute paths count.
+const openFiles = async conn => {
+  const res = await conn.call('tools/call', { name: 'get_all_opened_file_paths', arguments: {} })
+  return (res?.content ?? [])
+    .flatMap(c => (c.text ?? '').split('\n'))
+    .map(p => p.trim())
+    .filter(p => p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p))
+}
+
+const refreshTabs = async port => {
+  const conn = conns.get(port)
+  if (!conn?.isReady) return
+  try {
+    const files = await openFiles(conn)
+    // The window may have gone, or reconnected, while we asked.
+    if (conns.get(port) !== conn) return
+    if (JSON.stringify(files) === JSON.stringify(tabs.get(port))) return
+    tabs.set(port, files)
+    report()
+  } catch {}
+}
+
+// Several hints in a row (a caret event per keystroke) make one refresh.
+const refreshTabsSoon = port => {
+  clearTimeout(tabsSoon.get(port))
+  tabsSoon.set(
+    port,
+    setTimeout(() => {
+      tabsSoon.delete(port)
+      void refreshTabs(port)
+    }, TABS_SOON_MS),
+  )
+}
+
 // A window with no selection event since we connected: its title names the
 // current file ("<project> – <file>"); find that among its open tabs, if only
 // one tab has that name.
@@ -314,8 +362,7 @@ const fromTitle = async port => {
   const name = (titles.get(port) ?? '').split(' – ').slice(1).join(' – ').trim()
   if (!conn || !name) return
   try {
-    const res = await conn.call('tools/call', { name: 'get_all_opened_file_paths', arguments: {} })
-    const paths = (res?.content ?? []).flatMap(c => (c.text ?? '').split('\n')).map(p => p.trim())
+    const paths = await openFiles(conn)
     const [file, ...others] = paths.filter(p => p.endsWith(`/${name}`))
     if (file && !others.length && source === port && !latest.has(port)) emit({ ...describe(conn.lock, file), fromTitle: true })
   } catch {}
@@ -367,7 +414,8 @@ const connect = lock => {
       conn.isReady = true
       failures.delete(lock.port)
       report()
-      return markReady()
+      markReady()
+      return refreshTabsSoon(lock.port)
     }
     if (answers.has(m.id)) {
       answers.get(m.id)(m)
@@ -380,6 +428,7 @@ const connect = lock => {
       }
       latest.set(lock.port, toSelection(m.params ?? {}, lock))
       show(lock.port)
+      refreshTabsSoon(lock.port)
     }
   }
   let isClosed = false
@@ -390,6 +439,7 @@ const connect = lock => {
       conns.delete(lock.port)
       latest.delete(lock.port)
       titles.delete(lock.port)
+      tabs.delete(lock.port)
       // The plugin closes the socket on a token it doesn't accept, before the
       // handshake; after it, a close is the window going away.
       const error = typeof reason === 'string' ? reason : 'closed before the MCP handshake (auth token rejected?)'
@@ -420,6 +470,7 @@ const scan = () => {
     conn?.ws.socket?.destroy()
     latest.delete(lock.port)
     titles.delete(lock.port)
+    tabs.delete(lock.port)
     connect(lock)
   }
   for (const [port, conn] of conns) {
@@ -542,6 +593,8 @@ const trackFocus = async () => {
       const [port] = match
       const isNewTitle = titles.get(port) !== title
       titles.set(port, title)
+      // A new title may be a tab opened or closed.
+      if (isNewTitle) refreshTabsSoon(port)
       // Another window came to the front, or this one, still without an
       // event, now shows another file.
       if (port !== source || (isNewTitle && !latest.has(port))) show(port)
@@ -565,12 +618,99 @@ const trackFocus = async () => {
   setTimeout(trackFocus, FOCUS_MS)
 }
 
+// The plugin's openFile switches the window to the file, but makeFrontmost
+// raises nothing on macOS: an app in the background may not take focus. The
+// window is raised through System Events (Accessibility, as trackFocus), by
+// its title; without that access, the IDE comes forward on its last used one.
+const WINDOW_TITLES = `on run argv
+  set AppleScript's text item delimiters to linefeed
+  tell application "System Events" to return (name of every window of (first process whose unix id is (item 1 of argv as integer))) as text
+end run`
+const RAISE_WINDOW = `on run argv
+  tell application "System Events" to tell (first process whose unix id is (item 1 of argv as integer))
+    perform action "AXRaise" of (first window whose name is (item 2 of argv))
+    set frontmost to true
+  end tell
+end run`
+
+const raise = async conn => {
+  const pid = String(conn.lock.pid)
+  try {
+    const title = (await run('osascript', ['-e', WINDOW_TITLES, pid])).split('\n').find(t => isTitleOf(t, conn))
+    if (title) {
+      await run('osascript', ['-e', RAISE_WINDOW, pid, title])
+      return
+    }
+  } catch {}
+  const app = appOf(conn.lock.pid)
+  if (app) await run('open', [app])
+}
+
+// Opens `file` (a tab, usually) in the window on `port`, or only brings the
+// window forward without one.
+const openIn = async (port, file) => {
+  const conn = conns.get(port)
+  if (!conn?.isReady) throw new Error('that IDE window is no longer connected')
+  if (file) {
+    const res = await conn.call('tools/call', {
+      name: 'openFile',
+      arguments: { filePath: file, preview: false, selectToEndOfLine: false, makeFrontmost: true },
+    })
+    if (res?.isError) throw new Error((res.content ?? []).map(c => c.text ?? '').join(' ').trim() || 'openFile failed')
+    refreshTabsSoon(port)
+  }
+  if (process.platform === 'darwin') await raise(conn)
+}
+
+// The mod's way to us: our stdin isn't open to it, a socket is. In a private
+// folder of its own, so no other user reaches it where the temp folder is
+// shared (/tmp on Linux). Unix only: on Windows a path there is a named pipe,
+// which the mod's fetch can't reach. The menu needs it, selections don't: a
+// socket that fails leaves the menu out, never us.
+const startControl = () => {
+  let controlDir
+  try {
+    controlDir = fs.mkdtempSync(`${os.tmpdir()}/ide-ref-`)
+  } catch {
+    return undefined
+  }
+  const path = `${controlDir}/bridge.sock`
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', async () => {
+      try {
+        if (req.method !== 'POST' || req.url !== '/open') throw Object.assign(new Error('not found'), { status: 404 })
+        const { port, file } = JSON.parse(body || '{}')
+        await openIn(String(port), typeof file === 'string' && file ? file : undefined)
+        res.writeHead(204).end()
+      } catch (err) {
+        res.writeHead(err.status ?? 500, { 'content-type': 'text/plain' }).end(err.message)
+      }
+    })
+  })
+  const removeDir = () => {
+    try {
+      fs.rmSync(controlDir, { recursive: true, force: true })
+    } catch {}
+  }
+  server.on('error', () => {
+    server.close()
+    removeDir()
+  })
+  server.listen(path, () => print({ control: path }))
+  process.on('exit', removeDir)
+  return server
+}
+const control = process.platform === 'win32' ? undefined : startControl()
+
 // Close every connection with a handshake rather than dropping it: the
 // plugin's cleanup of a dropped client can fail and leave it counted as
 // connected, which leaves its Claude Code button inert.
 const leave = () => {
   if (isLeaving) return
   isLeaving = true
+  control?.close()
   for (const { ws } of conns.values()) {
     try {
       ws.close()
@@ -610,4 +750,7 @@ setInterval(() => {
 
 scan()
 setInterval(scan, SCAN_MS)
+setInterval(() => {
+  for (const [port, conn] of conns) if (conn.isReady) void refreshTabs(port)
+}, TABS_MS)
 if (process.platform === 'darwin') setTimeout(trackFocus, FOCUS_MS)
